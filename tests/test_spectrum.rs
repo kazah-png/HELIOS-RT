@@ -6,8 +6,8 @@
 //!   level, and decrease monotonically beyond the Wien peak.
 
 use helios_rt::math::{
-    blackbody_radiance, d65_adaptation, sample_hero_wavelengths, spectral_to_xyz_d65,
-    D65_X, D65_Y, HERO_WAVELENGTHS, LAMBDA_MAX, LAMBDA_MIN,
+    blackbody_radiance, d65_adaptation, sample_hero_wavelengths, spectral_to_xyz_d65, D65_X, D65_Y,
+    HERO_WAVELENGTHS, LAMBDA_MAX, LAMBDA_MIN,
 };
 
 #[test]
@@ -39,7 +39,10 @@ fn planck_respects_stefan_boltzmann_scaling() {
     let low = integral_bb(1200.0);
     let mid = integral_bb(2500.0);
     let high = integral_bb(4000.0);
-    assert!(low < mid && mid < high, "blackbody integral must increase with T");
+    assert!(
+        low < mid && mid < high,
+        "blackbody integral must increase with T"
+    );
 }
 
 #[test]
@@ -58,7 +61,7 @@ fn hero_wavelengths_lie_inside_band() {
     assert!(h.primary >= LAMBDA_MIN && h.primary <= LAMBDA_MAX);
     for c in h.companions {
         assert!(
-            c >= LAMBDA_MIN && c <= LAMBDA_MAX,
+            (LAMBDA_MIN..=LAMBDA_MAX).contains(&c),
             "companion {c} out of visible band"
         );
     }
@@ -73,7 +76,7 @@ fn integral_bb(t: f32) -> f64 {
     for i in 0..=N {
         let l = LAMBDA_MIN + step * i as f32;
         let w = if i == 0 || i == N { 0.5 } else { 1.0 };
-        s += blackbody_radiance(l, t) as f64 * w as f64;
+        s += blackbody_radiance(l, t) as f64 * w;
     }
     s * step as f64
 }

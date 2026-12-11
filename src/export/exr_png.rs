@@ -40,6 +40,7 @@ pub fn accumulate_to_png(
             img.put_pixel(x, y, image::Rgb([pr, pg, pb]));
         }
     }
-    img.save(path).map_err(|e| format!("png write {path}: {e}"))?;
+    img.save(path)
+        .map_err(|e| format!("png write {path}: {e}"))?;
     Ok(())
 }

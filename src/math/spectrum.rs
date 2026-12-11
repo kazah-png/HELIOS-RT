@@ -71,8 +71,8 @@ pub fn cie1931(lambda: f32) -> (f32, f32, f32) {
 /// Argument order: lambda in nanometres (converted to metres internally).
 #[inline(always)]
 pub fn blackbody_radiance(lambda_nm: f32, temperature_k: f32) -> f32 {
-    const H: f32 = 6.62607015e-34;
-    const C: f32 = 2.99792458e8;
+    const H: f32 = 6.626_07e-34;
+    const C: f32 = 2.997_924_5e8;
     const KB: f32 = 1.380649e-23;
     let l = lambda_nm * 1e-9;
     if l <= 0.0 || temperature_k <= 0.0 {
@@ -90,7 +90,7 @@ pub fn blackbody_radiance(lambda_nm: f32, temperature_k: f32) -> f32 {
 /// Stefan-Boltzmann total (scalar) exitance for verification: sigma * T^4.
 #[inline(always)]
 pub fn stefan_boltzmann_exitance(temperature_k: f32) -> f32 {
-    const SIGMA: f32 = 5.670374419e-8;
+    const SIGMA: f32 = 5.670_374_4e-8;
     SIGMA * temperature_k * temperature_k * temperature_k * temperature_k
 }
 
@@ -157,7 +157,7 @@ pub fn spectral_to_xyz_d65<F: Fn(f32) -> f32>(sample: F, n: usize) -> (f32, f32,
 /// Standard sRGB primaries + D65 white; clamps negative channels to 0.
 pub fn xyz_to_srgb_linear(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     let r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
-    let g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
+    let g = -0.969_266 * x + 1.8760108 * y + 0.0415560 * z;
     let b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
     (r.max(0.0), g.max(0.0), b.max(0.0))
 }
@@ -209,7 +209,10 @@ pub fn sample_hero_wavelengths(u1: f32, u2: f32, u3: f32, u4: f32) -> HeroWavele
         companions[k as usize] = LAMBDA_MIN + wrapped;
     }
     let _ = (u2, u3, u4); // companions are stratified deterministically; u2..u4 reserved
-    HeroWavelengthSet { primary, companions }
+    HeroWavelengthSet {
+        primary,
+        companions,
+    }
 }
 
 /// MIS weight for transporting radiance on `lambda` given the sampled set.

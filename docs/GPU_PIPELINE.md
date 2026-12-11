@@ -49,7 +49,26 @@ separate `(p, T, …)` field; pressure lives in its own buffer. After an odd fra
 count the host copies the "B" buffers back to "A" so the tracer always reads the
 fully projected field.
 
-### 2.2 Spectral path tracer
+### 2.2 Presentation pass (windowed viewer)
+
+`present.wgsl` + `gpu/present.rs` render the accumulated image onto the
+swapchain without any buffer→texture copies. A full-screen triangle vertex
+shader feeds a fragment shader that reads `out_img` (a `read` storage buffer)
+indexed by `@builtin(position)` and reapplies the same ACES tone map and
+`1 - exp(-4x)` curve as `export/exr_png.rs`, so on-screen matches the PNG.
+
+Bind-group layout:
+
+```
+binding 0  uniform  params   // view_res (uv32), samples (uv32)
+binding 1  storage img       // read-only accumulated RGBA32F image
+```
+
+The view is drawn with `load: Load` except on the very first frame (black
+clear), relying on the fact that the accumulated image keeps growing as samples
+are added, giving progressive refinement.
+
+### 2.3 Spectral path tracer
 
 `spectral_pt.wgsl` dispatches one **8×8** workgroup per image tile
 (`dispatch_pathtrace`), so a `W×H` image needs `⌈W/8⌉ × ⌈H/8⌉` workgroups.

@@ -86,7 +86,11 @@ impl Vec3 {
     #[inline(always)]
     pub fn orthonormal_basis(self) -> (Self, Self) {
         let n = self.normalized();
-        let up = if n.y.abs() < 0.999 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let up = if n.y.abs() < 0.999 {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
         let t = up.cross(n).normalized();
         let b = n.cross(t);
         (t, b)
@@ -238,9 +242,18 @@ impl Mat4 {
     #[inline(always)]
     pub fn transform_point(&self, p: Vec3) -> Vec3 {
         let v = Vec4::new(p.x, p.y, p.z, 1.0);
-        let x = self.cols[0].x * v.x + self.cols[1].x * v.y + self.cols[2].x * v.z + self.cols[3].x * v.w;
-        let y = self.cols[0].y * v.x + self.cols[1].y * v.y + self.cols[2].y * v.z + self.cols[3].y * v.w;
-        let z = self.cols[0].z * v.x + self.cols[1].z * v.y + self.cols[2].z * v.z + self.cols[3].z * v.w;
+        let x = self.cols[0].x * v.x
+            + self.cols[1].x * v.y
+            + self.cols[2].x * v.z
+            + self.cols[3].x * v.w;
+        let y = self.cols[0].y * v.x
+            + self.cols[1].y * v.y
+            + self.cols[2].y * v.z
+            + self.cols[3].y * v.w;
+        let z = self.cols[0].z * v.x
+            + self.cols[1].z * v.y
+            + self.cols[2].z * v.z
+            + self.cols[3].z * v.w;
         Vec3::new(x, y, z)
     }
     #[inline(always)]
@@ -317,8 +330,16 @@ impl AABB {
     #[inline(always)]
     pub fn union(&self, o: &AABB) -> AABB {
         AABB::new(
-            Vec3::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y), self.min.z.min(o.min.z)),
-            Vec3::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y), self.max.z.max(o.max.z)),
+            Vec3::new(
+                self.min.x.min(o.min.x),
+                self.min.y.min(o.min.y),
+                self.min.z.min(o.min.z),
+            ),
+            Vec3::new(
+                self.max.x.max(o.max.x),
+                self.max.y.max(o.max.y),
+                self.max.z.max(o.max.z),
+            ),
         )
     }
     #[inline(always)]
@@ -372,7 +393,12 @@ pub struct Ray {
 impl Ray {
     #[inline(always)]
     pub const fn new(origin: Vec3, dir: Vec3) -> Self {
-        Self { origin, dir, t_min: 0.0, t_max: f32::INFINITY }
+        Self {
+            origin,
+            dir,
+            t_min: 0.0,
+            t_max: f32::INFINITY,
+        }
     }
     #[inline(always)]
     pub fn at(&self, t: f32) -> Vec3 {

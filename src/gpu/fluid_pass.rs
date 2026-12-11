@@ -2,12 +2,12 @@
 //! The heavy bind-group construction lives in `main.rs` (the binary holds the
 //! buffers); these helpers keep the per-step dispatch concise.
 
-use wgpu::ComputePipeline;
 use crate::gpu::context::GpuContext;
+use wgpu::ComputePipeline;
 
 /// Grid dispatch size derived from the requested grid dims.
 pub fn dispatch_for(size: u32, wg: u32) -> u32 {
-    (size + wg - 1) / wg
+    size.div_ceil(wg)
 }
 
 /// Run the advection pass at grid resolution `size`.

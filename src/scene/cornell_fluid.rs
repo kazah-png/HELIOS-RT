@@ -5,7 +5,7 @@
 //! table, and the bounding box of the fluid volume used for Woodcock tracking.
 
 use crate::accel::Triangle;
-use crate::math::{AABB, Vec3};
+use crate::math::{Vec3, AABB};
 use crate::scene::material::Material;
 
 /// Small helper that owns the two interleaved geometry buffers.
@@ -15,7 +15,10 @@ struct B {
 }
 impl B {
     fn new() -> Self {
-        B { tris: Vec::new(), mats: Vec::new() }
+        B {
+            tris: Vec::new(),
+            mats: Vec::new(),
+        }
     }
     fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3, m: usize) {
         self.tris.push(Triangle { a, b, c });
@@ -63,24 +66,54 @@ impl Scene {
         materials[IB] = floor_col;
 
         // Floor quad.
-        b.quad(Vec3::new(1.0, -1.0, -1.0), Vec3::new(-1.0, -1.0, -1.0),
-               Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, 1.0), IB);
+        b.quad(
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            IB,
+        );
         // Ceiling quad.
-        b.quad(Vec3::new(1.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0),
-               Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0), IW);
+        b.quad(
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            IW,
+        );
         // Back wall (z = -1).
-        b.quad(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, -1.0),
-               Vec3::new(1.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0), IW);
+        b.quad(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            IW,
+        );
         // Red left wall (x = -1).
-        b.quad(Vec3::new(-1.0, -1.0, 1.0), Vec3::new(-1.0, -1.0, -1.0),
-               Vec3::new(-1.0, 1.0, -1.0), Vec3::new(-1.0, 1.0, 1.0), IR);
+        b.quad(
+            Vec3::new(-1.0, -1.0, 1.0),
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, 1.0),
+            IR,
+        );
         // Green right wall (x = +1).
-        b.quad(Vec3::new(1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, 1.0),
-               Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, -1.0), IG);
+        b.quad(
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            IG,
+        );
 
         // Ceiling area light.
-        b.quad(Vec3::new(0.2, 0.999, -0.2), Vec3::new(-0.2, 0.999, -0.2),
-               Vec3::new(-0.2, 0.999, 0.2), Vec3::new(0.2, 0.999, 0.2), IL);
+        b.quad(
+            Vec3::new(0.2, 0.999, -0.2),
+            Vec3::new(-0.2, 0.999, -0.2),
+            Vec3::new(-0.2, 0.999, 0.2),
+            Vec3::new(0.2, 0.999, 0.2),
+            IL,
+        );
 
         // Dispersive glass prism (triangular) on the floor.
         let p1 = Vec3::new(-0.45, -0.7, -0.55);

@@ -48,7 +48,10 @@ fn bvh_matches_bruteforce_on_random_mesh() {
             }
         }
     }
-    assert!(seen.iter().all(|&s| s), "some triangles missing from BVH leaves");
+    assert!(
+        seen.iter().all(|&s| s),
+        "some triangles missing from BVH leaves"
+    );
 
     // Connectivity: every non-root node must be the child of exactly one internal
     // node (so no orphan leaf is silently unreachable).
@@ -56,18 +59,26 @@ fn bvh_matches_bruteforce_on_random_mesh() {
     for (i, node) in bvh.nodes.iter().enumerate() {
         if !node.is_leaf() {
             let (l, r) = (node.left_child(), node.right_child());
-            assert!(l < bvh.nodes.len() && r < bvh.nodes.len(), "internal child out of range at {i}");
+            assert!(
+                l < bvh.nodes.len() && r < bvh.nodes.len(),
+                "internal child out of range at {i}"
+            );
             parent_count[l] += 1;
             parent_count[r] += 1;
         }
     }
     assert!(
         parent_count[bvh.root] == 0,
-        "root node {} must not be a child of any node", bvh.root
+        "root node {} must not be a child of any node",
+        bvh.root
     );
-    for i in 0..bvh.nodes.len() {
+    for (i, _node) in bvh.nodes.iter().enumerate() {
         if i != bvh.root {
-            assert!(parent_count[i] == 1, "node {i} reachable from {:#} parents", parent_count[i]);
+            assert!(
+                parent_count[i] == 1,
+                "node {i} reachable from {:#} parents",
+                parent_count[i]
+            );
         }
     }
 
@@ -91,10 +102,7 @@ fn bvh_matches_bruteforce_on_random_mesh() {
             (None, None) => {}
             (Some((tb, _)), Some((tf, _))) => {
                 let rel = (tb - tf).abs() / tb.max(1e-6);
-                assert!(
-                    rel < 1e-3,
-                    "BVH distance {tf} != brute {tb} (rel {rel})"
-                );
+                assert!(rel < 1e-3, "BVH distance {tf} != brute {tb} (rel {rel})");
             }
             (None, Some(_)) => panic!("BVH reported a hit where brute-force found none"),
             (Some((tb, bi)), None) => {

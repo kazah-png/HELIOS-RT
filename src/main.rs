@@ -1,14 +1,20 @@
-//! HELIOS-RT binary. Primary mode is a headless render/benchmark CLI:
+//! HELIOS-RT binary. Two modes:
 //!   helios-rt --headless --width 384 --height 384 --samples 128 --frames 4
-//!            --grid 32 --out render.png
-//! A winit windowed viewer is planned; the headless path is the verified one.
+//!            --grid 32 --out render.png      -> write a PNG, no window
+//!   helios-rt --width 512 --height 512        -> interactive real-time viewer
+//!
+//! The headless path is the CI-verified one; the windowed path accumulates the
+//! same spectral path tracer progress on the swapchain.
 
 mod export;
 mod gpu;
 
 use wgpu::util::DeviceExt;
 
+use helios_rt::math::Vec3;
 use helios_rt::scene::Scene;
+
+type Ctx = gpu::context::GpuContext;
 
 #[derive(Clone)]
 struct Opts {
@@ -22,7 +28,15 @@ struct Opts {
 }
 impl Default for Opts {
     fn default() -> Self {
-        Self { headless: false, width: 384, height: 384, samples: 32, frames: 4, grid: 24, out: "output.png".into() }
+        Self {
+            headless: false,
+            width: 512,
+            height: 512,
+            samples: 64,
+            frames: 4,
+            grid: 24,
+            out: "output.png".into(),
+        }
     }
 }
 fn parse_args() -> Opts {
@@ -31,12 +45,36 @@ fn parse_args() -> Opts {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--headless" => o.headless = true,
-            "--width" => if let Some(v) = it.next() { o.width = v.parse().unwrap_or(o.width) },
-            "--height" => if let Some(v) = it.next() { o.height = v.parse().unwrap_or(o.height) },
-            "--samples" => if let Some(v) = it.next() { o.samples = v.parse().unwrap_or(o.samples) },
-            "--frames" => if let Some(v) = it.next() { o.frames = v.parse().unwrap_or(o.frames) },
-            "--grid" => if let Some(v) = it.next() { o.grid = v.parse().unwrap_or(o.grid) },
-            "--out" => if let Some(v) = it.next() { o.out = v },
+            "--width" => {
+                if let Some(v) = it.next() {
+                    o.width = v.parse().unwrap_or(o.width)
+                }
+            }
+            "--height" => {
+                if let Some(v) = it.next() {
+                    o.height = v.parse().unwrap_or(o.height)
+                }
+            }
+            "--samples" => {
+                if let Some(v) = it.next() {
+                    o.samples = v.parse().unwrap_or(o.samples)
+                }
+            }
+            "--frames" => {
+                if let Some(v) = it.next() {
+                    o.frames = v.parse().unwrap_or(o.frames)
+                }
+            }
+            "--grid" => {
+                if let Some(v) = it.next() {
+                    o.grid = v.parse().unwrap_or(o.grid)
+                }
+            }
+            "--out" => {
+                if let Some(v) = it.next() {
+                    o.out = v
+                }
+            }
             _ => {}
         }
     }
@@ -45,41 +83,75 @@ fn parse_args() -> Opts {
 
 fn main() {
     let opts = parse_args();
-    if !opts.headless {
-        println!("HELIOS-RT v0.1\nWindowed viewer is planned; run with --headless for the verified render path.");
-        println!("  helios-rt --headless --samples 128 --frames 4 --out render.png");
-        std::process::exit(0);
+    let result = if opts.headless {
+        run_headless(opts.clone())
+    } else {
+        run_windowed(opts.clone())
+    };
+    if let Err(e) = result {
+        eprintln!("HELIOS-RT error: {e}");
+        std::process::exit(1);
     }
-    match run_headless(opts.clone()) {
-        Ok(()) => println!("HELIOS-RT: render written to {}", opts.out),
-        Err(e) => {
-            eprintln!("HELIOS-RT error: {e}");
-            std::process::exit(1);
-        }
+    if opts.headless {
+        println!("HELIOS-RT: render written to {}", opts.out);
     }
 }
 
-type Ctx = gpu::context::GpuContext;
+// ---------------------------------------------------------------------------
+// Shared render rig
+// ---------------------------------------------------------------------------
 
-fn run_headless(opts: Opts) -> Result<(), String> {
-    let ctx = gpu::context::init()?;
-    println!("HELIOS-RT: adapter {}", ctx.adapter_info.name);
+/// Everything the spectral path tracer needs to dispatch samples: the geometry,
+/// material / fluid buffers and the target image. Owned by the caller.
+struct RenderRig {
+    out_img: wgpu::Buffer,
+    pt_params: wgpu::Buffer,
+    p_pt: wgpu::ComputePipeline,
+    pt_bg: wgpu::BindGroup,
+    tri_count: u32,
+    fmin: Vec3,
+    fmax: Vec3,
+    n: u32,
+    w: u32,
+    h: u32,
+}
 
-    let scene = Scene::cornell_fluid();
+impl RenderRig {
+    /// Trace one spectral sample for the given global sample index (over a run
+    /// of `total` samples). Repeated calls accumulate in `out_img`.
+    fn step(&self, ctx: &Ctx, sample_global: u32, total: u32) {
+        write_pt_params(
+            ctx,
+            &self.pt_params,
+            self.w,
+            self.h,
+            sample_global,
+            self.tri_count,
+            self.fmin,
+            self.fmax,
+            self.n,
+            total,
+        );
+        gpu::pathtrace_pass::dispatch_pathtrace(ctx, &self.p_pt, &self.pt_bg, self.w, self.h);
+    }
+}
+
+/// Build the fluid field, run the solver, and assemble the path-tracer rig.
+fn setup_render(ctx: &Ctx, scene: &Scene, opts: &Opts) -> Result<RenderRig, String> {
     let w = opts.width.max(2);
     let h = opts.height.max(2);
     let n = opts.grid.max(2);
     let cells = n as u64 * n as u64 * n as u64;
     let gbytes = cells * 16;
 
-    // ---- fluid buffers -----------------------------------------------------
-    let vel_a = gpu::context::make_storage_buffer(&ctx, "vel_a", gbytes);
-    let vel_b = gpu::context::make_storage_buffer(&ctx, "vel_b", gbytes);
-    let field_a = gpu::context::make_storage_buffer(&ctx, "field_a", gbytes);
-    let field_b = gpu::context::make_storage_buffer(&ctx, "field_b", gbytes);
-    let pressure = gpu::context::make_storage_buffer(&ctx, "pressure", gbytes);
-    let divbuf = gpu::context::make_storage_buffer(&ctx, "div", gbytes);
+    let vel_a = gpu::context::make_storage_buffer(ctx, "vel_a", gbytes);
+    let vel_b = gpu::context::make_storage_buffer(ctx, "vel_b", gbytes);
+    let field_a = gpu::context::make_storage_buffer(ctx, "field_a", gbytes);
+    let field_b = gpu::context::make_storage_buffer(ctx, "field_b", gbytes);
+    let pressure = gpu::context::make_storage_buffer(ctx, "pressure", gbytes);
+    let divbuf = gpu::context::make_storage_buffer(ctx, "div", gbytes);
 
+    // initial fluid volume: a hot smoke ball injected at mid-height
     let mut field_init = vec![0.0f32; (cells * 4) as usize];
     let mut vel_init = vec![0.0f32; (cells * 4) as usize];
     let ci = n / 2;
@@ -87,93 +159,320 @@ fn run_headless(opts: Opts) -> Result<(), String> {
     for z in 1..n - 1 {
         for y in 1..n - 1 {
             for x in 1..n - 1 {
-                let d2 = ((x as f32 - ci as f32).powi(2) + (y as f32 - ci as f32).powi(2)
-                    + (z as f32 - ci as f32).powi(2)).sqrt();
+                let d2 = ((x as f32 - ci as f32).powi(2)
+                    + (y as f32 - ci as f32).powi(2)
+                    + (z as f32 - ci as f32).powi(2))
+                .sqrt();
                 let off = ((z as usize * n as usize + y as usize) * n as usize + x as usize) * 4;
                 if d2 < r2 {
-                    field_init[off] = 0.6;
-                    field_init[off + 1] = 1300.0;
-                    field_init[off + 2] = 1.0;
+                    field_init[off] = 0.6; // smoke density
+                    field_init[off + 1] = 1300.0; // temperature K
+                    field_init[off + 2] = 1.0; // fuel
                     vel_init[off + 1] = 0.05;
                 }
             }
         }
     }
     let vel0 = vec![0.0f32; (cells * 4) as usize];
-    ctx.queue.write_buffer(&vel_a, 0, bytemuck::cast_slice(&vel_init));
-    ctx.queue.write_buffer(&field_a, 0, bytemuck::cast_slice(&field_init));
-    ctx.queue.write_buffer(&vel_b, 0, bytemuck::cast_slice(&vel0));
-    ctx.queue.write_buffer(&field_b, 0, bytemuck::cast_slice(&vel0));
+    ctx.queue
+        .write_buffer(&vel_a, 0, bytemuck::cast_slice(&vel_init));
+    ctx.queue
+        .write_buffer(&field_a, 0, bytemuck::cast_slice(&field_init));
+    ctx.queue
+        .write_buffer(&vel_b, 0, bytemuck::cast_slice(&vel0));
+    ctx.queue
+        .write_buffer(&field_b, 0, bytemuck::cast_slice(&vel0));
 
-    // fluid params uniform
-    let fbuf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("fluid_params"),
-        contents: &[0u8; 64],
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
+    let fbuf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_params"),
+            contents: &[0u8; 64],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
 
-    // fluid pipelines + layouts
-    let (la, _pa) = fluid_layouts(&ctx, 4);
-    let (lf, _pf) = fluid_layouts(&ctx, 3);
-    let (lp, _pp) = fluid_layouts(&ctx, 3);
-    let p_a = gpu::context::create_compute_pipeline(&ctx, "advect",
-        &gpu::context::shader_combine(&["fluid_advect.wgsl"])?, Some(&_pa), "main")?;
-    let p_f = gpu::context::create_compute_pipeline(&ctx, "forces",
-        &gpu::context::shader_combine(&["fluid_forces.wgsl"])?, Some(&_pf), "main")?;
-    let p_p = gpu::context::create_compute_pipeline(&ctx, "project",
-        &gpu::context::shader_combine(&["fluid_project.wgsl"])?, Some(&_pp), "main")?;
+    let (la, _pa) = fluid_layouts(ctx, 4);
+    let (lf, _pf) = fluid_layouts(ctx, 3);
+    let (lp, _pp) = fluid_layouts(ctx, 3);
+    let p_a = gpu::context::create_compute_pipeline(
+        ctx,
+        "advect",
+        &gpu::context::shader_combine(&["fluid_advect.wgsl"])?,
+        Some(&_pa),
+        "main",
+    )?;
+    let p_f = gpu::context::create_compute_pipeline(
+        ctx,
+        "forces",
+        &gpu::context::shader_combine(&["fluid_forces.wgsl"])?,
+        Some(&_pf),
+        "main",
+    )?;
+    let p_p = gpu::context::create_compute_pipeline(
+        ctx,
+        "project",
+        &gpu::context::shader_combine(&["fluid_project.wgsl"])?,
+        Some(&_pp),
+        "main",
+    )?;
 
-    // scene buffers
     let mut tri_flat: Vec<f32> = Vec::new();
     for t in &scene.triangles {
-        tri_flat.push(t.a.x); tri_flat.push(t.a.y); tri_flat.push(t.a.z);
-        tri_flat.push(t.b.x); tri_flat.push(t.b.y); tri_flat.push(t.b.z);
-        tri_flat.push(t.c.x); tri_flat.push(t.c.y); tri_flat.push(t.c.z);
+        tri_flat.push(t.a.x);
+        tri_flat.push(t.a.y);
+        tri_flat.push(t.a.z);
+        tri_flat.push(t.b.x);
+        tri_flat.push(t.b.y);
+        tri_flat.push(t.b.z);
+        tri_flat.push(t.c.x);
+        tri_flat.push(t.c.y);
+        tri_flat.push(t.c.z);
     }
-    let tris = gpu::context::make_storage_buffer(&ctx, "tris", (tri_flat.len() * 4) as u64);
-    ctx.queue.write_buffer(&tris, 0, bytemuck::cast_slice(&tri_flat));
-    let mat_b = gpu::context::make_storage_buffer(&ctx, "materials", (scene.materials.len() * 48) as u64);
-    ctx.queue.write_buffer(&mat_b, 0, bytemuck::cast_slice(&scene.materials));
-    let tri_mat_b = gpu::context::make_storage_buffer(&ctx, "tri_mat", (scene.tri_material.len() * 4) as u64);
-    ctx.queue.write_buffer(&tri_mat_b, 0, bytemuck::cast_slice(&scene.tri_material));
+    let tris = gpu::context::make_storage_buffer(ctx, "tris", (tri_flat.len() * 4) as u64);
+    ctx.queue
+        .write_buffer(&tris, 0, bytemuck::cast_slice(&tri_flat));
+    let mat_b =
+        gpu::context::make_storage_buffer(ctx, "materials", (scene.materials.len() * 48) as u64);
+    ctx.queue
+        .write_buffer(&mat_b, 0, bytemuck::cast_slice(&scene.materials));
+    let tri_mat_b =
+        gpu::context::make_storage_buffer(ctx, "tri_mat", (scene.tri_material.len() * 4) as u64);
+    ctx.queue
+        .write_buffer(&tri_mat_b, 0, bytemuck::cast_slice(&scene.tri_material));
 
-    // output image
     let out_bytes = (w as u64) * (h as u64) * 4 * 4;
-    let out_img = gpu::context::make_storage_buffer(&ctx, "out_img", out_bytes);
+    let out_img = gpu::context::make_storage_buffer(ctx, "out_img", out_bytes);
 
-    // PT params + pipeline + layout
-    let pt_params = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("pt_params"),
-        contents: &[0u8; 256],
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
+    let pt_params = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pt_params"),
+            contents: &[0u8; 256],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
     let pt_src = gpu::context::shader_combine(&["common.wgsl", "spectral_pt.wgsl"])?;
-    let (lpt, ppt) = fluid_layouts(&ctx, 6);
-    let p_pt = gpu::context::create_compute_pipeline(&ctx, "pt", &pt_src, Some(&ppt), "main")?;
+    let (lpt, ppt) = fluid_layouts(ctx, 6);
+    let p_pt = gpu::context::create_compute_pipeline(ctx, "pt", &pt_src, Some(&ppt), "main")?;
 
     println!(
         "HELIOS-RT: scene {} tris, fluid {}^3, image {}x{}, samples {}",
-        scene.triangles.len(), n, w, h, opts.samples
+        scene.triangles.len(),
+        n,
+        w,
+        h,
+        opts.samples
     );
 
     let spacing = 2.0 / n as f32;
-    run_fluid(&ctx, &opts, n, spacing, &fbuf, &la, &lf, &lp, &p_a, &p_f, &p_p, &vel_a, &vel_b, &field_a, &field_b, &pressure, &divbuf)?;
+    run_fluid(
+        ctx, opts, n, spacing, &fbuf, &la, &lf, &lp, &p_a, &p_f, &p_p, &vel_a, &vel_b, &field_a,
+        &field_b, &pressure, &divbuf,
+    )?;
 
-    // PT bind group
-    let pt_bg = build_pt_bind_group(&ctx, &lpt, &tris, &mat_b, &tri_mat_b, &vel_a, &field_a, &out_img, &pt_params);
-    let dx = (w + 7) / 8;
-    let dy = (h + 7) / 8;
+    let pt_bg = build_pt_bind_group(
+        ctx, &lpt, &tris, &mat_b, &tri_mat_b, &vel_a, &field_a, &out_img, &pt_params,
+    );
+
+    Ok(RenderRig {
+        out_img,
+        pt_params,
+        p_pt,
+        pt_bg,
+        tri_count: scene.triangles.len() as u32,
+        fmin: scene.fluid_domain.min,
+        fmax: scene.fluid_domain.max,
+        n,
+        w,
+        h,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Headless mode
+// ---------------------------------------------------------------------------
+
+fn run_headless(opts: Opts) -> Result<(), String> {
+    let ctx = gpu::context::init()?;
+    println!("HELIOS-RT: adapter {}", ctx.adapter_info.name);
+
+    let scene = Scene::cornell_fluid();
+    let rig = setup_render(&ctx, &scene, &opts)?;
+
     for s in 0..opts.samples {
-        write_pt_params(&ctx, &pt_params, w, h, s, &scene, n, opts.samples);
-        gpu::pathtrace_pass::dispatch_pathtrace(&ctx, &p_pt, &pt_bg, w, h);
-        let _ = (dx, dy);
+        rig.step(&ctx, s, opts.samples);
     }
 
-    let data = gpu::context::read_buffer_blocking(&ctx, &out_img, out_bytes);
+    let out_bytes = (rig.w as u64) * (rig.h as u64) * 4 * 4;
+    let data = gpu::context::read_buffer_blocking(&ctx, &rig.out_img, out_bytes);
     let accum: &[f32] = bytemuck::cast_slice(&data);
-    export::accumulate_to_png(accum, w, h, opts.samples, &opts.out)?;
+    export::accumulate_to_png(accum, rig.w, rig.h, opts.samples, &opts.out)?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Windowed interactive viewer
+// ---------------------------------------------------------------------------
+
+fn run_windowed(opts: Opts) -> Result<(), String> {
+    use winit::application::ApplicationHandler;
+    use winit::event::WindowEvent;
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+    use winit::window::{Window, WindowId};
+
+    struct App {
+        opts: Opts,
+        instance: Option<wgpu::Instance>,
+        ctx: Option<Ctx>,
+        rig: Option<RenderRig>,
+        presenter: Option<gpu::present::Presenter>,
+        surface: Option<wgpu::Surface<'static>>,
+        config: Option<wgpu::SurfaceConfiguration>,
+        window: Option<Window>,
+        total: u32,
+        running: bool,
+    }
+
+    impl ApplicationHandler for App {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            if self.running {
+                return;
+            }
+            let window = el
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("HELIOS-RT — real-time spectral path tracer + CFD"),
+                )
+                .expect("window");
+
+            let instance = gpu::context::create_instance();
+            let wh = window.window_handle().expect("window handle");
+            let dh = window.display_handle().expect("display handle");
+            let surface = unsafe {
+                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: dh.as_raw(),
+                    raw_window_handle: wh.as_raw(),
+                })
+            }
+            .expect("surface");
+
+            let w = self.opts.width.max(2);
+            let h = self.opts.height.max(2);
+            let ctx = gpu::context::init_for(&instance, Some(&surface)).expect("context");
+            let scene = Scene::cornell_fluid();
+            let rig = setup_render(&ctx, &scene, &self.opts).expect("rig");
+
+            let format = surface.get_capabilities(&ctx.adapter).formats[0];
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: w,
+                height: h,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: surface.get_capabilities(&ctx.adapter).alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 1,
+            };
+            surface.configure(&ctx.device, &config);
+
+            let presenter =
+                gpu::present::Presenter::new(&ctx, &rig.out_img, w, h, format).expect("presenter");
+
+            println!(
+                "HELIOS-RT: adapter {} — interactive viewer, {}x{}",
+                ctx.adapter_info.name, w, h
+            );
+            self.instance = Some(instance);
+            self.ctx = Some(ctx);
+            self.rig = Some(rig);
+            self.presenter = Some(presenter);
+            self.surface = Some(surface);
+            self.config = Some(config);
+            self.window = Some(window);
+            self.total = 0;
+            self.running = true;
+        }
+
+        fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+            match event {
+                WindowEvent::CloseRequested => el.exit(),
+                WindowEvent::Resized(size) => {
+                    if let Some(surface) = &self.surface {
+                        if let Some(ctx) = &self.ctx {
+                            if let Some(config) = &mut self.config {
+                                config.width = size.width.max(1);
+                                config.height = size.height.max(1);
+                                surface.configure(&ctx.device, config);
+                            }
+                        }
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                WindowEvent::RedrawRequested => self.render(el),
+                _ => {}
+            }
+        }
+
+        fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    impl App {
+        fn render(&mut self, el: &ActiveEventLoop) {
+            let (ctx, rig, presenter, surface) =
+                match (&self.ctx, &self.rig, &self.presenter, &self.surface) {
+                    (Some(c), Some(r), Some(p), Some(s)) => (c, r, p, s),
+                    _ => return,
+                };
+            // accumulate a batch of samples (progressive refinement)
+            let batch = 8u32;
+            for k in 0..batch {
+                rig.step(ctx, self.total + k, self.total + batch);
+            }
+            self.total += batch;
+
+            presenter.update(ctx, rig.w, rig.h, self.total);
+
+            let frame = match surface.get_current_texture() {
+                Ok(f) => f,
+                Err(_) => {
+                    el.exit();
+                    return;
+                }
+            };
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            presenter.draw(ctx, &view, self.total <= batch);
+            frame.present();
+        }
+    }
+
+    let mut app = App {
+        opts,
+        instance: None,
+        ctx: None,
+        rig: None,
+        presenter: None,
+        surface: None,
+        config: None,
+        window: None,
+        total: 0,
+        running: false,
+    };
+    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Fluid solver helper functions
+// ---------------------------------------------------------------------------
 
 fn fluid_layouts(ctx: &Ctx, storages: u32) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
     let l = gpu::context::make_storage_layout(ctx, "bg", true, storages);
@@ -181,6 +480,7 @@ fn fluid_layouts(ctx: &Ctx, storages: u32) -> (wgpu::BindGroupLayout, wgpu::Pipe
     (l, pl)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fluid(
     ctx: &Ctx,
     opts: &Opts,
@@ -200,7 +500,6 @@ fn run_fluid(
     pressure: &wgpu::Buffer,
     divbuf: &wgpu::Buffer,
 ) -> Result<(), String> {
-    // Ping-pong flag toggles which pair is "current".
     let mut even = true;
     for _ in 0..opts.frames {
         let (vcurrent, vnext, fcurrent, fnext) = if even {
@@ -216,14 +515,18 @@ fn run_fluid(
         let fbg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("forces_bg"),
             layout: lf,
-            entries: &[bind_buf(fbuf, 0), storage_buf(vcurrent, 1), storage_buf(fcurrent, 2), storage_buf(vnext, 3)],
+            entries: &[
+                bind_buf(fbuf, 0),
+                storage_buf(vcurrent, 1),
+                storage_buf(fcurrent, 2),
+                storage_buf(vnext, 3),
+            ],
         });
         gpu::fluid_pass::dispatch_forces(ctx, p_f, &fbg, n);
 
         project_pass(ctx, p_p, lp, fbuf, n, spacing, vnext, pressure, divbuf, 40)?;
         even = !even;
     }
-    // final copy if odd count so PT reads a fully-updated buffer
     if !even {
         copy_buffer(ctx, vel_b, vel_a, (n as u64).pow(3) * 16);
         copy_buffer(ctx, field_b, field_a, (n as u64).pow(3) * 16);
@@ -253,6 +556,7 @@ fn advect_bind_group(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_pass(
     ctx: &Ctx,
     pip: &wgpu::ComputePipeline,
@@ -268,7 +572,12 @@ fn project_pass(
     let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("proj_bg"),
         layout: lp,
-        entries: &[bind_buf(params, 0), storage_buf(vel, 1), storage_buf(pressure, 2), storage_buf(divbuf, 3)],
+        entries: &[
+            bind_buf(params, 0),
+            storage_buf(vel, 1),
+            storage_buf(pressure, 2),
+            storage_buf(divbuf, 3),
+        ],
     });
     write_project_mode(ctx, params, n, spacing, 0);
     gpu::fluid_pass::dispatch_project(ctx, pip, &bg, n);
@@ -282,7 +591,9 @@ fn project_pass(
 }
 
 fn copy_buffer(ctx: &Ctx, src: &wgpu::Buffer, dst: &wgpu::Buffer, size: u64) {
-    let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     enc.copy_buffer_to_buffer(src, 0, dst, 0, size);
     ctx.queue.submit(Some(enc.finish()));
 }
@@ -339,31 +650,56 @@ fn write_project_mode(ctx: &Ctx, buf: &wgpu::Buffer, n: u32, spacing: f32, mode:
     ctx.queue.write_buffer(buf, 0, &d);
 }
 
-fn write_pt_params(ctx: &Ctx, buf: &wgpu::Buffer, w: u32, h: u32, sample: u32, scene: &Scene, n: u32, samples: u32) {
-    use helios_rt::math::Vec3;
+#[allow(clippy::too_many_arguments)]
+fn write_pt_params(
+    ctx: &Ctx,
+    buf: &wgpu::Buffer,
+    w: u32,
+    h: u32,
+    sample: u32,
+    tri_count: u32,
+    fmin: Vec3,
+    fmax: Vec3,
+    n: u32,
+    samples: u32,
+) {
     let mut d = [0u8; 256];
     wu(&mut d, 0, w);
     wu(&mut d, 4, h);
-    wu(&mut d, 8, sample);       // global sample index (RNG seed; hero companion sel = %4 in shader)
+    wu(&mut d, 8, sample); // global sample index (RNG seed; hero companion sel = %4 in shader)
     wf(&mut d, 16, sample as f32 / samples.max(1) as f32);
     let eye = Vec3::new(0.0, 0.2, 3.2);
-    wf(&mut d, 32, eye.x); wf(&mut d, 36, eye.y); wf(&mut d, 40, eye.z);
+    wf(&mut d, 32, eye.x);
+    wf(&mut d, 36, eye.y);
+    wf(&mut d, 40, eye.z);
     let fwd = Vec3::new(0.0, -0.15, -1.0).normalized();
-    wf(&mut d, 48, fwd.x); wf(&mut d, 52, fwd.y); wf(&mut d, 56, fwd.z);
-    wf(&mut d, 64, 0.0); wf(&mut d, 68, 1.0); wf(&mut d, 72, 0.0);
+    wf(&mut d, 48, fwd.x);
+    wf(&mut d, 52, fwd.y);
+    wf(&mut d, 56, fwd.z);
+    wf(&mut d, 64, 0.0);
+    wf(&mut d, 68, 1.0);
+    wf(&mut d, 72, 0.0);
     let right = fwd.cross(Vec3::new(0.0, 1.0, 0.0)).normalized();
-    wf(&mut d, 80, right.x); wf(&mut d, 84, right.y); wf(&mut d, 88, right.z);
-    // WGSL true layout: vec3 members are size 12 / align 16, so the following
-    // fields sit at these offsets (not the naive 16-spaced ones).
+    wf(&mut d, 80, right.x);
+    wf(&mut d, 84, right.y);
+    wf(&mut d, 88, right.z);
+    // WGSL true layout: vec3 members are 12 bytes at 16-byte alignment.
     wf(&mut d, 92, (55.0f32).to_radians());
-    wf(&mut d, 96, scene.fluid_domain.min.x); wf(&mut d, 100, scene.fluid_domain.min.y); wf(&mut d, 104, scene.fluid_domain.min.z);
-    wf(&mut d, 112, scene.fluid_domain.max.x); wf(&mut d, 116, scene.fluid_domain.max.y); wf(&mut d, 120, scene.fluid_domain.max.z);
-    wu(&mut d, 128, n); wu(&mut d, 132, n); wu(&mut d, 136, n); wu(&mut d, 140, 0);
-    wu(&mut d, 140, scene.triangles.len() as u32);
+    wf(&mut d, 96, fmin.x);
+    wf(&mut d, 100, fmin.y);
+    wf(&mut d, 104, fmin.z);
+    wf(&mut d, 112, fmax.x);
+    wf(&mut d, 116, fmax.y);
+    wf(&mut d, 120, fmax.z);
+    wu(&mut d, 128, n);
+    wu(&mut d, 132, n);
+    wu(&mut d, 136, n);
+    wu(&mut d, 140, tri_count);
     wf(&mut d, 144, 0.9);
     ctx.queue.write_buffer(buf, 0, &d);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pt_bind_group(
     ctx: &Ctx,
     l: &wgpu::BindGroupLayout,
@@ -387,7 +723,11 @@ fn build_pt_bind_group(
             bind_buf(field, 5),
             wgpu::BindGroupEntry {
                 binding: 6,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: out_img, offset: 0, size: None }),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: out_img,
+                    offset: 0,
+                    size: None,
+                }),
             },
         ],
     })

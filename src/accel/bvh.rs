@@ -6,7 +6,7 @@
 //! packed count whose high byte is the leaf marker `0xFF`. This keeps GPU
 //! traversal short-stack friendly.
 
-use crate::math::{AABB, Ray, Vec3};
+use crate::math::{Ray, Vec3, AABB};
 use bytemuck::{Pod, Zeroable};
 
 #[derive(Clone, Copy, Debug)]
@@ -89,8 +89,10 @@ impl BvhNode {
         self.right_or_pack as usize
     }
     pub fn bounds(&self) -> AABB {
-        AABB::new(Vec3::new(self.bmin[0], self.bmin[1], self.bmin[2]),
-                  Vec3::new(self.bmax[0], self.bmax[1], self.bmax[2]))
+        AABB::new(
+            Vec3::new(self.bmin[0], self.bmin[1], self.bmin[2]),
+            Vec3::new(self.bmax[0], self.bmax[1], self.bmax[2]),
+        )
     }
 }
 
@@ -103,7 +105,11 @@ pub struct BuildParams {
 }
 impl Default for BuildParams {
     fn default() -> Self {
-        Self { leaf_size: 2, max_depth: 40, bin_count: 16 }
+        Self {
+            leaf_size: 2,
+            max_depth: 40,
+            bin_count: 16,
+        }
     }
 }
 
@@ -119,12 +125,25 @@ impl Bvh {
     /// Build a SAH BVH from a slice of triangles.
     pub fn build(tris: &[Triangle], params: BuildParams) -> Self {
         if tris.is_empty() {
-            return Self { nodes: Vec::new(), tri_indices: Vec::new(), root: 0 };
+            return Self {
+                nodes: Vec::new(),
+                tri_indices: Vec::new(),
+                root: 0,
+            };
         }
         let mut order: Vec<u32> = (0..tris.len() as u32).collect();
-        let mut builder = Builder { tris, order: &mut order, nodes: Vec::new(), params };
+        let mut builder = Builder {
+            tris,
+            order: &mut order,
+            nodes: Vec::new(),
+            params,
+        };
         let root = builder.build_all(0, tris.len(), 0);
-        Bvh { nodes: builder.nodes, tri_indices: order, root }
+        Bvh {
+            nodes: builder.nodes,
+            tri_indices: order,
+            root,
+        }
     }
 
     /// Intersect a ray with the BVH; returns (t, triangle_index).
@@ -227,7 +246,13 @@ impl<'a> Builder<'a> {
             cmax = cmax.max_comp(c);
         }
         let ext = cmax - cmin;
-        let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
         let span = ext.component(axis);
         if span <= 1e-9 || count < 3 {
             return self.push_node(bounds, start as u32, LEAF_MASK | count as u32);
@@ -237,7 +262,12 @@ impl<'a> Builder<'a> {
         // BVH: it always halves the count, guaranteeing a balanced binary tree
         // that covers every primitive exactly once.
         let mut coords: Vec<(f32, u32)> = (start..start + count)
-            .map(|k| (self.tris[self.order[k] as usize].centroid().component(axis), self.order[k]))
+            .map(|k| {
+                (
+                    self.tris[self.order[k] as usize].centroid().component(axis),
+                    self.order[k],
+                )
+            })
             .collect();
         coords.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for (i, (_, idx)) in coords.into_iter().enumerate() {

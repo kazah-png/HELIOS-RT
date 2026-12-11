@@ -1,6 +1,6 @@
 [package]
 name = "helios-rt"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "HELIOS-RT: a Rayleigh-class real-time spectral path tracer coupled to a 3D Eulerian Navier-Stokes fluid solver (Rust + wgpu/WGSL)."
 license = "MIT"

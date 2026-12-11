@@ -95,9 +95,12 @@ fn project(u: &mut Grid, iterations: usize, h: f32) -> (f64, f64) {
         for z in 1..N - 1 {
             for y in 1..N - 1 {
                 for x in 1..N - 1 {
-                    let lap_sum = pcell(&p, z, y, x + 2) + pcell(&p, z, y, x - 2)
-                        + pcell(&p, z, y + 2, x) + pcell(&p, z, y - 2, x)
-                        + pcell(&p, z + 2, y, x) + pcell(&p, z - 2, y, x);
+                    let lap_sum = pcell(&p, z, y, x + 2)
+                        + pcell(&p, z, y, x - 2)
+                        + pcell(&p, z, y + 2, x)
+                        + pcell(&p, z, y - 2, x)
+                        + pcell(&p, z + 2, y, x)
+                        + pcell(&p, z - 2, y, x);
                     q[z][y][x][0] = (lap_sum - 4.0 * rhs[z][y][x][0]) * inv_6;
                 }
             }
@@ -139,5 +142,8 @@ fn uniform_field_stays_divergence_free() {
     let mut u: Grid = Box::new([[[[2.0f32; 3]; N]; N]; N]);
     let _ = project(&mut u, 8, h);
     let norm = l2_divergence(&u, h);
-    assert!(norm < 1e-4, "uniform field divergence should stay ~0, got {norm}");
+    assert!(
+        norm < 1e-4,
+        "uniform field divergence should stay ~0, got {norm}"
+    );
 }

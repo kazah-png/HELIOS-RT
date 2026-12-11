@@ -4,6 +4,20 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- Interactive `winit` real-time viewer: opens a window and progressively
+  refines the spectral path-traced image on the swapchain (8 samples/redraw),
+  using a dedicated full-screen presentation pass that tone-maps the
+  accumulated image in-shader (`shaders/present.wgsl`).
+- `GpuContext` now also retains the `adapter` (needed for surface config) and
+  exposes `create_instance` / `init_for` for surface-compatible device setup.
+
+### Changed
+- Renderer setup refactored into a shared `RenderRig` used by both headless and
+  windowed modes.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

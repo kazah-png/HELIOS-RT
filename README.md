@@ -60,6 +60,15 @@ the high-performance adapter.
 
 ## Run
 
+### Interactive viewer (real time)
+
+```bash
+cargo run --release -- --width 512 --height 512
+```
+
+Opens a window and refines the spectral image progressively on the swapchain
+(8 samples per redraw). Close the window to exit.
+
 ### Headless render (verified path)
 
 ```bash
@@ -82,8 +91,7 @@ cargo run --release -- --headless \
 | `--grid` | `24` | Fluid grid resolution `N³` (e.g. `32` → `32×32×32`). |
 | `--out` | `output.png` | Output PNG path. |
 
-A `winit` windowed viewer is planned; the headless path is the currently
-verified and supported one.
+Running without `--headless` launches the `winit` interactive viewer.
 
 ---
 
@@ -141,9 +149,9 @@ cargo test --release
 
 ## Roadmap (sketch)
 
-- `v0.2` — windowed viewer (`winit`), camera orbit controls.
 - `v0.3` — balanced multiple-importance sampling + spectral-to-sRGB integration.
 - `v0.4` — fluid emission → visible flame coupling tuned for fire renders.
+- `v0.5` — camera orbit controls in the interactive viewer.
 
 ## License
 
