@@ -7,6 +7,10 @@ third-party rendering frameworks — the whole tracing and simulation stack live
 in this repo.
 
 <p align="center">
+  <img src="assets/logo.png" width="140" alt="HELIOS-RT logo"/>
+</p>
+
+<p align="center">
   <img src="examples/preview_v0.1.png" width="480"
        alt="HELIOS-RT 0.1 preview: Cornell box with area light and dispersive prism"/>
   <br/>
