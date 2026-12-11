@@ -181,8 +181,10 @@ fn trace(lambda: f32, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
                 // blackbody emission weighted by majorant extinction
                 var ext = params.majorant * dens;
                 trans *= exp(-ext * dt);
-                let emit = blackbody_weight(lambda, temp) * (1.0 - exp(-ext * dt));
-                radiance += throughput * (emit * vec3<f32>(1.0));
+                // volumetric blackbody emission with an HDR fire-intensity factor,
+                // weighted by the CIE observer so the spectrum yields a warm hue
+                let emit = blackbody_weight(lambda, temp) * (1.0 - exp(-ext * dt)) * 9.0;
+                radiance += throughput * (emit * fire_color(temp));
                 // Henyey-Greenstein in-scatter toward the viewer
                 let hg = henyey_greenstein(dot(dir, vec3<f32>(0.0, 1.0, 0.0)), 0.3);
                 radiance += throughput * hg * cell.x * params.majorant * dt;

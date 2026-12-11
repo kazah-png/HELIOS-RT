@@ -83,8 +83,22 @@ fn blackbody(lambda_nm: f32, t: f32) -> f32 {
 
 // normalised approx blackbody weight in [0,1] over the visible band
 fn blackbody_weight(lambda_nm: f32, t: f32) -> f32 {
-    const SCALE: f32 = 1.0 / 1.8e13;
+    // Recalibrated so flame-core temperatures (2000-4000 K) produce visible
+    // thermal emission; the 5600 K area light still clamps to 1.0.
+    const SCALE: f32 = 1.0 / 2.4e12;
     return clamp(blackbody(lambda_nm, t) * SCALE, 0.0, 1.0);
+}
+
+// Approximate fire color ramp for a glowing soot plume: dark red -> orange ->
+// yellow -> warm white as T rises. Keeps volumetric flame visible and warm.
+fn fire_color(t: f32) -> vec3<f32> {
+    let rt = clamp((t - 900.0) / 800.0, 0.0, 1.0);   // 900..1700 K
+    let ot = clamp((t - 1700.0) / 900.0, 0.0, 1.0);  // 1700..2600 K
+    let yt = clamp((t - 2600.0) / 1300.0, 0.0, 1.0); // 2600..3900 K
+    let r = 0.5 + 0.5 * rt + 0.5 * ot + 0.3 * yt;
+    let g = 0.15 * rt + 0.75 * ot + 0.85 * yt;
+    let b = 0.05 * ot + 0.5 * yt;
+    return vec3<f32>(r, g, b);
 }
 
 // Cauchy dispersion index: n(lambda) = A + B / lambda^2 (nm)

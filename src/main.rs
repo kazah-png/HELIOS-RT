@@ -3,8 +3,9 @@
 //!            --grid 32 --out render.png      -> write a PNG, no window
 //!   helios-rt --width 512 --height 512        -> interactive real-time viewer
 //!
-//! The headless path is the CI-verified one; the windowed path accumulates the
-//! same spectral path tracer progress on the swapchain.
+//! The headless path is the CI-verified one; the windowed viewer animates the
+//! fluid live: every redraw advances the Navier-Stokes solver one step, resets
+//! the accumulator and re-traces a fresh batch of spectral samples.
 
 mod export;
 mod gpu;
@@ -98,6 +99,187 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
+// Fluid solver (owns grid state, ping-pongs and pressure buffers)
+// ---------------------------------------------------------------------------
+
+struct FluidSolver {
+    vel_a: wgpu::Buffer,
+    vel_b: wgpu::Buffer,
+    field_a: wgpu::Buffer,
+    field_b: wgpu::Buffer,
+    pressure: wgpu::Buffer,
+    divbuf: wgpu::Buffer,
+    fbuf: wgpu::Buffer,
+    la: wgpu::BindGroupLayout,
+    lf: wgpu::BindGroupLayout,
+    lp: wgpu::BindGroupLayout,
+    p_a: wgpu::ComputePipeline,
+    p_f: wgpu::ComputePipeline,
+    p_p: wgpu::ComputePipeline,
+    n: u32,
+    spacing: f32,
+    even: bool,
+}
+
+impl FluidSolver {
+    /// Allocate the grid, seed a hot smoke ball, build pipelines and run
+    /// `warmup` solver steps so the field is alive before tracing starts.
+    fn new(ctx: &Ctx, n: u32, warmup: u32) -> Result<FluidSolver, String> {
+        let n = n.max(2);
+        let cells = n as u64 * n as u64 * n as u64;
+        let gbytes = cells * 16;
+
+        let vel_a = gpu::context::make_storage_buffer(ctx, "vel_a", gbytes);
+        let vel_b = gpu::context::make_storage_buffer(ctx, "vel_b", gbytes);
+        let field_a = gpu::context::make_storage_buffer(ctx, "field_a", gbytes);
+        let field_b = gpu::context::make_storage_buffer(ctx, "field_b", gbytes);
+        let pressure = gpu::context::make_storage_buffer(ctx, "pressure", gbytes);
+        let divbuf = gpu::context::make_storage_buffer(ctx, "div", gbytes);
+
+        // seed volume: a hot smoke ball at mid-height
+        let mut field_init = vec![0.0f32; (cells * 4) as usize];
+        let mut vel_init = vec![0.0f32; (cells * 4) as usize];
+        let ci = n / 2;
+        let r2 = n as f32 / 6.0;
+        for z in 1..n - 1 {
+            for y in 1..n - 1 {
+                for x in 1..n - 1 {
+                    let d2 = ((x as f32 - ci as f32).powi(2)
+                        + (y as f32 - ci as f32).powi(2)
+                        + (z as f32 - ci as f32).powi(2))
+                    .sqrt();
+                    let off =
+                        ((z as usize * n as usize + y as usize) * n as usize + x as usize) * 4;
+                    if d2 < r2 {
+                        field_init[off] = 0.7; // smoke density
+                        field_init[off + 1] = 3500.0; // temperature K (fire-like, glows visibly)
+                        field_init[off + 2] = 1.0; // fuel
+                        vel_init[off + 1] = 0.08;
+                    }
+                }
+            }
+        }
+        let vel0 = vec![0.0f32; (cells * 4) as usize];
+        ctx.queue
+            .write_buffer(&vel_a, 0, bytemuck::cast_slice(&vel_init));
+        ctx.queue
+            .write_buffer(&field_a, 0, bytemuck::cast_slice(&field_init));
+        ctx.queue
+            .write_buffer(&vel_b, 0, bytemuck::cast_slice(&vel0));
+        ctx.queue
+            .write_buffer(&field_b, 0, bytemuck::cast_slice(&vel0));
+
+        let fbuf = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fluid_params"),
+                contents: &[0u8; 64],
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let (la, _pa) = fluid_layouts(ctx, 4);
+        let (lf, _pf) = fluid_layouts(ctx, 3);
+        let (lp, _pp) = fluid_layouts(ctx, 3);
+        let p_a = gpu::context::create_compute_pipeline(
+            ctx,
+            "advect",
+            &gpu::context::shader_combine(&["fluid_advect.wgsl"])?,
+            Some(&_pa),
+            "main",
+        )?;
+        let p_f = gpu::context::create_compute_pipeline(
+            ctx,
+            "forces",
+            &gpu::context::shader_combine(&["fluid_forces.wgsl"])?,
+            Some(&_pf),
+            "main",
+        )?;
+        let p_p = gpu::context::create_compute_pipeline(
+            ctx,
+            "project",
+            &gpu::context::shader_combine(&["fluid_project.wgsl"])?,
+            Some(&_pp),
+            "main",
+        )?;
+
+        let mut s = FluidSolver {
+            vel_a,
+            vel_b,
+            field_a,
+            field_b,
+            pressure,
+            divbuf,
+            fbuf,
+            la,
+            lf,
+            lp,
+            p_a,
+            p_f,
+            p_p,
+            n,
+            spacing: 2.0 / n as f32,
+            even: true,
+        };
+        for _ in 0..warmup {
+            s.step(ctx);
+        }
+        Ok(s)
+    }
+
+    /// Advance the solver one full step (advect → forces → projection).
+    fn step(&mut self, ctx: &Ctx) {
+        let (vcur, vnext, fcur, fnext) = if self.even {
+            (&self.vel_a, &self.vel_b, &self.field_a, &self.field_b)
+        } else {
+            (&self.vel_b, &self.vel_a, &self.field_b, &self.field_a)
+        };
+        let n = self.n;
+        let spacing = self.spacing;
+
+        write_fluid_params(ctx, &self.fbuf, n, spacing, 0.05, 0.75);
+        let abg = advect_bind_group(ctx, &self.la, &self.fbuf, vcur, vnext, fcur, fnext);
+        gpu::fluid_pass::dispatch_advect(ctx, &self.p_a, &abg, n);
+
+        write_fluid_params_forces(ctx, &self.fbuf, n, spacing, 0.05);
+        let fbg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("forces_bg"),
+            layout: &self.lf,
+            entries: &[
+                bind_buf(&self.fbuf, 0),
+                storage_buf(vcur, 1),
+                storage_buf(fcur, 2),
+                storage_buf(vnext, 3),
+            ],
+        });
+        gpu::fluid_pass::dispatch_forces(ctx, &self.p_f, &fbg, n);
+
+        project_pass(
+            ctx,
+            &self.p_p,
+            &self.lp,
+            &self.fbuf,
+            n,
+            spacing,
+            vnext,
+            &self.pressure,
+            &self.divbuf,
+            40,
+        )
+        .ok();
+        self.even = !self.even;
+    }
+
+    /// Make sure the live field ends up in the "A" pair (what the tracer reads).
+    fn sync_to_a(&self, ctx: &Ctx) {
+        if !self.even {
+            let size = (self.n as u64).pow(3) * 16;
+            copy_buffer(ctx, &self.vel_b, &self.vel_a, size);
+            copy_buffer(ctx, &self.field_b, &self.field_a, size);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared render rig
 // ---------------------------------------------------------------------------
 
@@ -105,6 +287,7 @@ fn main() {
 /// material / fluid buffers and the target image. Owned by the caller.
 struct RenderRig {
     out_img: wgpu::Buffer,
+    zero: wgpu::Buffer,
     pt_params: wgpu::Buffer,
     p_pt: wgpu::ComputePipeline,
     pt_bg: wgpu::BindGroup,
@@ -134,87 +317,23 @@ impl RenderRig {
         );
         gpu::pathtrace_pass::dispatch_pathtrace(ctx, &self.p_pt, &self.pt_bg, self.w, self.h);
     }
+
+    /// Clear the accumulated image to zero (used when the fluid moves on).
+    fn reset(&self, ctx: &Ctx) {
+        let size = (self.w as u64) * (self.h as u64) * 16;
+        copy_buffer(ctx, &self.zero, &self.out_img, size);
+    }
 }
 
-/// Build the fluid field, run the solver, and assemble the path-tracer rig.
-fn setup_render(ctx: &Ctx, scene: &Scene, opts: &Opts) -> Result<RenderRig, String> {
+/// Build the fluid solver (run to the desired start frame), the scene geometry
+/// buffers, and the path-tracer rig. Returns `(rig, solver)`; the solver can be
+/// advanced on later frames to animate the smoke/fire.
+fn setup_render(ctx: &Ctx, scene: &Scene, opts: &Opts) -> Result<(RenderRig, FluidSolver), String> {
     let w = opts.width.max(2);
     let h = opts.height.max(2);
     let n = opts.grid.max(2);
-    let cells = n as u64 * n as u64 * n as u64;
-    let gbytes = cells * 16;
 
-    let vel_a = gpu::context::make_storage_buffer(ctx, "vel_a", gbytes);
-    let vel_b = gpu::context::make_storage_buffer(ctx, "vel_b", gbytes);
-    let field_a = gpu::context::make_storage_buffer(ctx, "field_a", gbytes);
-    let field_b = gpu::context::make_storage_buffer(ctx, "field_b", gbytes);
-    let pressure = gpu::context::make_storage_buffer(ctx, "pressure", gbytes);
-    let divbuf = gpu::context::make_storage_buffer(ctx, "div", gbytes);
-
-    // initial fluid volume: a hot smoke ball injected at mid-height
-    let mut field_init = vec![0.0f32; (cells * 4) as usize];
-    let mut vel_init = vec![0.0f32; (cells * 4) as usize];
-    let ci = n / 2;
-    let r2 = n as f32 / 6.0;
-    for z in 1..n - 1 {
-        for y in 1..n - 1 {
-            for x in 1..n - 1 {
-                let d2 = ((x as f32 - ci as f32).powi(2)
-                    + (y as f32 - ci as f32).powi(2)
-                    + (z as f32 - ci as f32).powi(2))
-                .sqrt();
-                let off = ((z as usize * n as usize + y as usize) * n as usize + x as usize) * 4;
-                if d2 < r2 {
-                    field_init[off] = 0.6; // smoke density
-                    field_init[off + 1] = 1300.0; // temperature K
-                    field_init[off + 2] = 1.0; // fuel
-                    vel_init[off + 1] = 0.05;
-                }
-            }
-        }
-    }
-    let vel0 = vec![0.0f32; (cells * 4) as usize];
-    ctx.queue
-        .write_buffer(&vel_a, 0, bytemuck::cast_slice(&vel_init));
-    ctx.queue
-        .write_buffer(&field_a, 0, bytemuck::cast_slice(&field_init));
-    ctx.queue
-        .write_buffer(&vel_b, 0, bytemuck::cast_slice(&vel0));
-    ctx.queue
-        .write_buffer(&field_b, 0, bytemuck::cast_slice(&vel0));
-
-    let fbuf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_params"),
-            contents: &[0u8; 64],
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-    let (la, _pa) = fluid_layouts(ctx, 4);
-    let (lf, _pf) = fluid_layouts(ctx, 3);
-    let (lp, _pp) = fluid_layouts(ctx, 3);
-    let p_a = gpu::context::create_compute_pipeline(
-        ctx,
-        "advect",
-        &gpu::context::shader_combine(&["fluid_advect.wgsl"])?,
-        Some(&_pa),
-        "main",
-    )?;
-    let p_f = gpu::context::create_compute_pipeline(
-        ctx,
-        "forces",
-        &gpu::context::shader_combine(&["fluid_forces.wgsl"])?,
-        Some(&_pf),
-        "main",
-    )?;
-    let p_p = gpu::context::create_compute_pipeline(
-        ctx,
-        "project",
-        &gpu::context::shader_combine(&["fluid_project.wgsl"])?,
-        Some(&_pp),
-        "main",
-    )?;
+    let solver = FluidSolver::new(ctx, n, opts.frames)?;
 
     let mut tri_flat: Vec<f32> = Vec::new();
     for t in &scene.triangles {
@@ -242,6 +361,7 @@ fn setup_render(ctx: &Ctx, scene: &Scene, opts: &Opts) -> Result<RenderRig, Stri
 
     let out_bytes = (w as u64) * (h as u64) * 4 * 4;
     let out_img = gpu::context::make_storage_buffer(ctx, "out_img", out_bytes);
+    let zero = gpu::context::make_storage_buffer(ctx, "zero", out_bytes);
 
     let pt_params = ctx
         .device
@@ -263,18 +383,21 @@ fn setup_render(ctx: &Ctx, scene: &Scene, opts: &Opts) -> Result<RenderRig, Stri
         opts.samples
     );
 
-    let spacing = 2.0 / n as f32;
-    run_fluid(
-        ctx, opts, n, spacing, &fbuf, &la, &lf, &lp, &p_a, &p_f, &p_p, &vel_a, &vel_b, &field_a,
-        &field_b, &pressure, &divbuf,
-    )?;
-
     let pt_bg = build_pt_bind_group(
-        ctx, &lpt, &tris, &mat_b, &tri_mat_b, &vel_a, &field_a, &out_img, &pt_params,
+        ctx,
+        &lpt,
+        &tris,
+        &mat_b,
+        &tri_mat_b,
+        &solver.vel_a,
+        &solver.field_a,
+        &out_img,
+        &pt_params,
     );
 
-    Ok(RenderRig {
+    let rig = RenderRig {
         out_img,
+        zero,
         pt_params,
         p_pt,
         pt_bg,
@@ -284,7 +407,8 @@ fn setup_render(ctx: &Ctx, scene: &Scene, opts: &Opts) -> Result<RenderRig, Stri
         n,
         w,
         h,
-    })
+    };
+    Ok((rig, solver))
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +420,8 @@ fn run_headless(opts: Opts) -> Result<(), String> {
     println!("HELIOS-RT: adapter {}", ctx.adapter_info.name);
 
     let scene = Scene::cornell_fluid();
-    let rig = setup_render(&ctx, &scene, &opts)?;
+    let (rig, solver) = setup_render(&ctx, &scene, &opts)?;
+    solver.sync_to_a(&ctx);
 
     for s in 0..opts.samples {
         rig.step(&ctx, s, opts.samples);
@@ -325,11 +450,11 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
         instance: Option<wgpu::Instance>,
         ctx: Option<Ctx>,
         rig: Option<RenderRig>,
+        solver: Option<FluidSolver>,
         presenter: Option<gpu::present::Presenter>,
         surface: Option<wgpu::Surface<'static>>,
         config: Option<wgpu::SurfaceConfiguration>,
         window: Option<Window>,
-        total: u32,
         running: bool,
     }
 
@@ -360,16 +485,18 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
             let h = self.opts.height.max(2);
             let ctx = gpu::context::init_for(&instance, Some(&surface)).expect("context");
             let scene = Scene::cornell_fluid();
-            let rig = setup_render(&ctx, &scene, &self.opts).expect("rig");
+            let (rig, solver) = setup_render(&ctx, &scene, &self.opts).expect("rig");
+            solver.sync_to_a(&ctx);
 
             let format = surface.get_capabilities(&ctx.adapter).formats[0];
+            let caps = surface.get_capabilities(&ctx.adapter);
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
                 width: w,
                 height: h,
                 present_mode: wgpu::PresentMode::Fifo,
-                alpha_mode: surface.get_capabilities(&ctx.adapter).alpha_modes[0],
+                alpha_mode: caps.alpha_modes[0],
                 view_formats: vec![],
                 desired_maximum_frame_latency: 1,
             };
@@ -379,17 +506,17 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
                 gpu::present::Presenter::new(&ctx, &rig.out_img, w, h, format).expect("presenter");
 
             println!(
-                "HELIOS-RT: adapter {} — interactive viewer, {}x{}",
+                "HELIOS-RT: adapter {} — interactive viewer, {}x{}, fluid animating",
                 ctx.adapter_info.name, w, h
             );
             self.instance = Some(instance);
             self.ctx = Some(ctx);
             self.rig = Some(rig);
+            self.solver = Some(solver);
             self.presenter = Some(presenter);
             self.surface = Some(surface);
             self.config = Some(config);
             self.window = Some(window);
-            self.total = 0;
             self.running = true;
         }
 
@@ -424,19 +551,42 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
 
     impl App {
         fn render(&mut self, el: &ActiveEventLoop) {
-            let (ctx, rig, presenter, surface) =
-                match (&self.ctx, &self.rig, &self.presenter, &self.surface) {
-                    (Some(c), Some(r), Some(p), Some(s)) => (c, r, p, s),
-                    _ => return,
-                };
-            // accumulate a batch of samples (progressive refinement)
-            let batch = 8u32;
-            for k in 0..batch {
-                rig.step(ctx, self.total + k, self.total + batch);
-            }
-            self.total += batch;
+            let ctx = match &self.ctx {
+                Some(c) => c,
+                None => return,
+            };
+            let rig = match &self.rig {
+                Some(r) => r,
+                None => return,
+            };
+            let presenter = match &self.presenter {
+                Some(p) => p,
+                None => return,
+            };
+            let surface = match &self.surface {
+                Some(s) => s,
+                None => return,
+            };
+            let solver = match &mut self.solver {
+                Some(s) => s,
+                None => return,
+            };
 
-            presenter.update(ctx, rig.w, rig.h, self.total);
+            // advance the fluid a few steps so the smoke/fire visibly evolves
+            let advance = 3u32;
+            for _ in 0..advance {
+                solver.step(ctx);
+            }
+            solver.sync_to_a(ctx);
+
+            // reset the accumulator and re-trace a fresh batch for this frame
+            let batch = 6u32;
+            rig.reset(ctx);
+            for k in 0..batch {
+                rig.step(ctx, k, batch);
+            }
+
+            presenter.update(ctx, rig.w, rig.h, batch);
 
             let frame = match surface.get_current_texture() {
                 Ok(f) => f,
@@ -448,7 +598,7 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            presenter.draw(ctx, &view, self.total <= batch);
+            presenter.draw(ctx, &view, true);
             frame.present();
         }
     }
@@ -458,11 +608,11 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
         instance: None,
         ctx: None,
         rig: None,
+        solver: None,
         presenter: None,
         surface: None,
         config: None,
         window: None,
-        total: 0,
         running: false,
     };
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
@@ -478,82 +628,6 @@ fn fluid_layouts(ctx: &Ctx, storages: u32) -> (wgpu::BindGroupLayout, wgpu::Pipe
     let l = gpu::context::make_storage_layout(ctx, "bg", true, storages);
     let pl = gpu::context::make_pipeline_layout(ctx, "pl", &l);
     (l, pl)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_fluid(
-    ctx: &Ctx,
-    opts: &Opts,
-    n: u32,
-    spacing: f32,
-    fbuf: &wgpu::Buffer,
-    la: &wgpu::BindGroupLayout,
-    lf: &wgpu::BindGroupLayout,
-    lp: &wgpu::BindGroupLayout,
-    p_a: &wgpu::ComputePipeline,
-    p_f: &wgpu::ComputePipeline,
-    p_p: &wgpu::ComputePipeline,
-    vel_a: &wgpu::Buffer,
-    vel_b: &wgpu::Buffer,
-    field_a: &wgpu::Buffer,
-    field_b: &wgpu::Buffer,
-    pressure: &wgpu::Buffer,
-    divbuf: &wgpu::Buffer,
-) -> Result<(), String> {
-    let mut even = true;
-    for _ in 0..opts.frames {
-        let (vcurrent, vnext, fcurrent, fnext) = if even {
-            (vel_a, vel_b, field_a, field_b)
-        } else {
-            (vel_b, vel_a, field_b, field_a)
-        };
-        write_fluid_params(ctx, fbuf, n, spacing, 0.05, 0.75);
-        let abg = advect_bind_group(ctx, la, fbuf, vcurrent, vnext, fcurrent, fnext);
-        gpu::fluid_pass::dispatch_advect(ctx, p_a, &abg, n);
-
-        write_fluid_params_forces(ctx, fbuf, n, spacing, 0.05);
-        let fbg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forces_bg"),
-            layout: lf,
-            entries: &[
-                bind_buf(fbuf, 0),
-                storage_buf(vcurrent, 1),
-                storage_buf(fcurrent, 2),
-                storage_buf(vnext, 3),
-            ],
-        });
-        gpu::fluid_pass::dispatch_forces(ctx, p_f, &fbg, n);
-
-        project_pass(ctx, p_p, lp, fbuf, n, spacing, vnext, pressure, divbuf, 40)?;
-        even = !even;
-    }
-    if !even {
-        copy_buffer(ctx, vel_b, vel_a, (n as u64).pow(3) * 16);
-        copy_buffer(ctx, field_b, field_a, (n as u64).pow(3) * 16);
-    }
-    Ok(())
-}
-
-fn advect_bind_group(
-    ctx: &Ctx,
-    layout: &wgpu::BindGroupLayout,
-    params: &wgpu::Buffer,
-    vin: &wgpu::Buffer,
-    vout: &wgpu::Buffer,
-    fin: &wgpu::Buffer,
-    fout: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("advect_bg"),
-        layout,
-        entries: &[
-            bind_buf(params, 0),
-            storage_buf(vin, 1),
-            storage_buf(vout, 2),
-            storage_buf(fin, 3),
-            storage_buf(fout, 4),
-        ],
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,6 +662,28 @@ fn project_pass(
     write_project_mode(ctx, params, n, spacing, 2);
     gpu::fluid_pass::dispatch_project(ctx, pip, &bg, n);
     Ok(())
+}
+
+fn advect_bind_group(
+    ctx: &Ctx,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    vin: &wgpu::Buffer,
+    vout: &wgpu::Buffer,
+    fin: &wgpu::Buffer,
+    fout: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("advect_bg"),
+        layout,
+        entries: &[
+            bind_buf(params, 0),
+            storage_buf(vin, 1),
+            storage_buf(vout, 2),
+            storage_buf(fin, 3),
+            storage_buf(fout, 4),
+        ],
+    })
 }
 
 fn copy_buffer(ctx: &Ctx, src: &wgpu::Buffer, dst: &wgpu::Buffer, size: u64) {
@@ -666,7 +762,7 @@ fn write_pt_params(
     let mut d = [0u8; 256];
     wu(&mut d, 0, w);
     wu(&mut d, 4, h);
-    wu(&mut d, 8, sample); // global sample index (RNG seed; hero companion sel = %4 in shader)
+    wu(&mut d, 8, sample);
     wf(&mut d, 16, sample as f32 / samples.max(1) as f32);
     let eye = Vec3::new(0.0, 0.2, 3.2);
     wf(&mut d, 32, eye.x);
@@ -695,7 +791,7 @@ fn write_pt_params(
     wu(&mut d, 132, n);
     wu(&mut d, 136, n);
     wu(&mut d, 140, tri_count);
-    wf(&mut d, 144, 0.9);
+    wf(&mut d, 144, 3.5); // majorant extinction (opaque-enough smoke to show flame hue)
     ctx.queue.write_buffer(buf, 0, &d);
 }
 

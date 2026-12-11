@@ -128,8 +128,9 @@ impl Scene {
         b.quad(p2, p3, q3, q2, IP); // slope
         b.quad(p3, p1, q1, q3, IP); // slope
 
-        // Fluid (smoke/fire) domain bounding box.
-        let fluid_domain = AABB::new(Vec3::new(-0.55, -1.0, -0.6), Vec3::new(0.4, 0.5, 0.4));
+        // Fluid (smoke/fire) domain bounding box — centred in the air so the
+        // flame floats visibly with space in front, behind and above it.
+        let fluid_domain = AABB::new(Vec3::new(-0.45, -0.35, -0.45), Vec3::new(0.35, 0.65, 0.35));
 
         Scene {
             triangles: b.tris,

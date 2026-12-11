@@ -11,10 +11,17 @@ in this repo.
 </p>
 
 <p align="center">
-  <img src="examples/preview_v0.1.png" width="480"
-       alt="HELIOS-RT 0.1 preview: Cornell box with area light and dispersive prism"/>
+  <img src="examples/preview_v0.3.png" width="480"
+       alt="HELIOS-RT 0.3 preview: Cornell box with live volumetric flame from the CFD grid"/>
   <br/>
-  <em>v0.1 render, 512×512, 3000 samples, RTX 4060 (~7 s).</em>
+  <em>v0.3 — live volumetric flame driven by the coupled 3D Navier-Stokes solver.</em>
+</p>
+
+<p align="center">
+  <img src="examples/preview_v0.1.png" width="360"
+       alt="HELIOS-RT 0.1 render of the Cornell box"/>
+  <br/>
+  <em>v0.1 — spectral Cornell box with area light and dispersive prism.</em>
 </p>
 
 Most renderers approximate light with three RGB channels. HELIOS-RT instead

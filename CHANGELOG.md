@@ -4,6 +4,24 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Live fluid in the viewer**: every redraw advances the Navier-Stokes solver
+  (several steps), resets the image accumulator and re-traces a fresh batch, so
+  smoke/fire evolves in real time on the swapchain.
+- Refactored the fluid into a persistent `FluidSolver` (owns grid, ping-pong and
+  pressure buffers) that both headless and windowed modes share; headless can
+  warm up N frames, the viewer steps it every frame.
+- **Volumetric flame**: the tracer now weights volumetric blackbody emission by a
+  fire-color temperature ramp (dark red → orange → yellow → warm white) and a
+  high-dynamic-range intensity factor, so the hot smoke visibly glows instead of
+  rendering as a flat medium.
+- Fluid bounding box moved to hover in the open air of the Cornell box for clearly
+  visible, separated volumetric flame.
+- `blackbody_weight` recalibrated for flame temperatures (2000–4000 K) while the
+  5600 K area light still clamps to full intensity.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
