@@ -23,3 +23,19 @@ All notable changes to HELIOS-RT are documented here. The format follows
 - Headless CLI benchmark/render path (`--headless`) and windowed viewer.
 - Numerical verification suites for spectral integration, BVH correctness and
   divergence-free projection.
+
+### Changed
+- First working end-to-end render: Cornell box with area light is produced to
+  a tone-mapped PNG (see `examples/`). Direct lighting now uses **next-event
+  estimation** with shadow rays, and the area-light emitter uses HDR radiance
+  for a well-exposed image.
+
+### Fixed
+- Triangle buffer stride corrected to 9 floats/triangle (`base = tri * 9`), so
+  brute-force scene intersection no longer reads corrupted geometry.
+- Uniform `Params` layout aligned with real WGSL offsets (a `vec3<f32>` is 12
+  bytes at 16-byte alignment, moving `fov`/`tri_count`/`majorant` to 92/140/144)
+  — previously produced a consistently all-black render.
+- Per-pixel RNG is now seeded so every texel/sample takes an independent random
+  walk instead of sharing one `var<private>` stream.
+- Dispersive glass base transmission set to 1.0 so the prism is transparent.

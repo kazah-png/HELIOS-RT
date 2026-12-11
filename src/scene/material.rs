@@ -68,6 +68,9 @@ impl Material {
     pub fn cauchy_glass(a: f32, b: f32, ior_outside: f32) -> Self {
         Self {
             kind: 2,
+            base_x: 1.0,
+            base_y: 1.0,
+            base_z: 1.0,
             cauchy_a: a,
             cauchy_b: b,
             roughness: 0.0,

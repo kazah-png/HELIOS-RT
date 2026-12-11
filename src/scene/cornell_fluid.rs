@@ -43,7 +43,7 @@ impl Scene {
         let white = Material::diffuse(0.75, 0.75, 0.75);
         let red = Material::diffuse(0.63, 0.065, 0.05);
         let green = Material::diffuse(0.14, 0.45, 0.09);
-        let light = Material::emitter(0.9, 0.9, 0.9, 5600.0);
+        let light = Material::emitter(40.0, 40.0, 40.0, 5600.0);
         let prism = Material::cauchy_glass(1.50, 2.0e3, 1.0);
         let floor_col = Material::diffuse(0.60, 0.58, 0.55);
 
