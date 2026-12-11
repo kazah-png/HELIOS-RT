@@ -1,0 +1,17 @@
+# Build artifacts
+/target
+Cargo.lock.orig
+
+# Rendered output
+*.png
+*.ppm
+*.exr
+!assets/**/*.png
+
+# Editor / OS cruft
+*.swp
+*.swo
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

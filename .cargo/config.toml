@@ -1,0 +1,3 @@
+# Release builds get the largest codegen budget; dev stays light for iteration.
+[profile.release]
+lto = "thin"
