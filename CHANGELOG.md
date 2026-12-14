@@ -4,6 +4,18 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- Flame now reads as a warm orange emitter: emission driven by a fire-color
+  ramp (dark red → orange → yellow → white) instead of flat weighting, an HDR
+  intensity factor, higher smoke opacity, and a heavily reduced grey-ish
+  in-scatter term so the flame keeps its hue instead of washing out.
+
+### Changed
+- Example render updated (`examples/preview_v0.5.png`); live flame stays visible
+  and warm in the animated viewer (a fixed still is subtle by design).
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

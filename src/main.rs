@@ -878,7 +878,7 @@ fn write_pt_params(
     wu(&mut d, 132, n);
     wu(&mut d, 136, n);
     wu(&mut d, 140, tri_count);
-    wf(&mut d, 144, 3.5); // majorant extinction (opaque-enough smoke to show flame hue)
+    wf(&mut d, 144, 6.0); // majorant extinction (opaque smoke -> flame hue dominates)
     ctx.queue.write_buffer(buf, 0, &d);
 }
 

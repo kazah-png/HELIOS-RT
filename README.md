@@ -11,10 +11,10 @@ in this repo.
 </p>
 
 <p align="center">
-  <img src="examples/preview_v0.3.png" width="480"
-       alt="HELIOS-RT 0.3 preview: Cornell box with live volumetric flame from the CFD grid"/>
+  <img src="examples/preview_v0.5.png" width="480"
+       alt="HELIOS-RT 0.5 preview: spectral Cornell box with orbital camera and volumetric flame"/>
   <br/>
-  <em>v0.3 — live volumetric flame driven by the coupled 3D Navier-Stokes solver.</em>
+  <em>v0.5 — spectral Cornell box, orbitable camera, live volumetric flame.</em>
 </p>
 
 <p align="center">
