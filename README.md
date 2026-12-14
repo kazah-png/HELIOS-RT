@@ -74,7 +74,11 @@ cargo run --release -- --width 512 --height 512
 ```
 
 Opens a window and refines the spectral image progressively on the swapchain
-(8 samples per redraw). Close the window to exit.
+(8 samples per redraw). The image resets and re-accumulates every redraw as the
+fluid animates. Close the window to exit.
+
+**Camera controls:** drag with the left button to orbit, scroll the wheel to
+zoom.
 
 ### Headless render (verified path)
 

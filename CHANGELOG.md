@@ -4,6 +4,19 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- **Orbit camera** for the interactive viewer: drag with the left button to
+  yaw/pitch around the flame, scroll to zoom. The trace basis (eye/forward/up/
+  right) is now derived from a `Camera` state shared by headless and windowed
+  modes, so the headless CLI inherits the orbit framing too.
+
+### Fixed
+- Orbit camera yaw now rotates in the world **XZ plane** (0 = camera on +Z,
+  looking into the Cornell box's open front). It previously rotated about the
+  wrong axis, framing a single wall.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

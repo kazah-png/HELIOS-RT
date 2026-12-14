@@ -6,7 +6,7 @@
 //! The headless path is the CI-verified one; the windowed viewer animates the
 //! fluid live: every redraw advances the Navier-Stokes solver one step, resets
 //! the accumulator and re-traces a fresh batch of spectral samples.
-
+//!
 mod export;
 mod gpu;
 
@@ -16,6 +16,53 @@ use helios_rt::math::Vec3;
 use helios_rt::scene::Scene;
 
 type Ctx = gpu::context::GpuContext;
+
+/// Orbit camera: the trace basis is derived from `(yaw, pitch)` around a fixed
+/// look-at `target` at distance `dist`, so the viewer can fly around the flame.
+#[derive(Clone, Copy)]
+struct Camera {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    target: Vec3,
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Camera {
+            yaw: 0.0,
+            pitch: 0.05,
+            dist: 3.0,
+            target: Vec3::new(0.0, 0.05, 0.15),
+        }
+    }
+}
+impl Camera {
+    fn eye(&self) -> Vec3 {
+        // yaw rotates in the XZ plane (0 yaw = camera on +Z axis facing -Z), so
+        // the scene's front (open) face is what the default view looks into.
+        let cp = self.pitch.cos();
+        let dir = Vec3::new(cp * self.yaw.sin(), self.pitch.sin(), cp * self.yaw.cos());
+        Vec3::new(
+            self.target.x + dir.x * self.dist,
+            self.target.y + dir.y * self.dist,
+            self.target.z + dir.z * self.dist,
+        )
+    }
+    fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let eye = self.eye();
+        let fwd = (self.target - eye).normalized();
+        let right = fwd.cross(Vec3::new(0.0, 1.0, 0.0)).normalized();
+        let up = right.cross(fwd);
+        (fwd, up, right)
+    }
+    fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw = (self.yaw - dx).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + dy).clamp(-1.5, 1.5);
+    }
+    fn zoom(&mut self, factor: f32) {
+        self.dist = (self.dist * factor).clamp(1.2, 10.0);
+    }
+}
 
 #[derive(Clone)]
 struct Opts {
@@ -302,7 +349,7 @@ struct RenderRig {
 impl RenderRig {
     /// Trace one spectral sample for the given global sample index (over a run
     /// of `total` samples). Repeated calls accumulate in `out_img`.
-    fn step(&self, ctx: &Ctx, sample_global: u32, total: u32) {
+    fn step(&self, ctx: &Ctx, cam: &Camera, sample_global: u32, total: u32) {
         write_pt_params(
             ctx,
             &self.pt_params,
@@ -314,6 +361,7 @@ impl RenderRig {
             self.fmax,
             self.n,
             total,
+            cam,
         );
         gpu::pathtrace_pass::dispatch_pathtrace(ctx, &self.p_pt, &self.pt_bg, self.w, self.h);
     }
@@ -423,8 +471,9 @@ fn run_headless(opts: Opts) -> Result<(), String> {
     let (rig, solver) = setup_render(&ctx, &scene, &opts)?;
     solver.sync_to_a(&ctx);
 
+    let cam = Camera::default();
     for s in 0..opts.samples {
-        rig.step(&ctx, s, opts.samples);
+        rig.step(&ctx, &cam, s, opts.samples);
     }
 
     let out_bytes = (rig.w as u64) * (rig.h as u64) * 4 * 4;
@@ -440,7 +489,7 @@ fn run_headless(opts: Opts) -> Result<(), String> {
 
 fn run_windowed(opts: Opts) -> Result<(), String> {
     use winit::application::ApplicationHandler;
-    use winit::event::WindowEvent;
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
     use winit::window::{Window, WindowId};
@@ -455,6 +504,9 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
         surface: Option<wgpu::Surface<'static>>,
         config: Option<wgpu::SurfaceConfiguration>,
         window: Option<Window>,
+        camera: Camera,
+        cursor_down: bool,
+        last_cur: Option<(f32, f32)>,
         running: bool,
     }
 
@@ -537,7 +589,38 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
                         w.request_redraw();
                     }
                 }
-                WindowEvent::RedrawRequested => self.render(el),
+                WindowEvent::CursorMoved { position, .. } => {
+                    if self.cursor_down {
+                        let (nx, ny) = (position.x as f32, position.y as f32);
+                        if let Some((lx, ly)) = self.last_cur {
+                            self.camera.orbit((nx - lx) * 0.005, (ny - ly) * 0.005);
+                        }
+                        self.last_cur = Some((nx, ny));
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.2,
+                    };
+                    self.camera.zoom((1.0 - y * 0.06).max(0.4));
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.cursor_down = state == ElementState::Pressed;
+                    if !self.cursor_down {
+                        self.last_cur = None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -581,9 +664,10 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
 
             // reset the accumulator and re-trace a fresh batch for this frame
             let batch = 6u32;
+            let cam = self.camera;
             rig.reset(ctx);
             for k in 0..batch {
-                rig.step(ctx, k, batch);
+                rig.step(ctx, &cam, k, batch);
             }
 
             presenter.update(ctx, rig.w, rig.h, batch);
@@ -613,6 +697,9 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
         surface: None,
         config: None,
         window: None,
+        camera: Camera::default(),
+        cursor_down: false,
+        last_cur: None,
         running: false,
     };
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
@@ -758,24 +845,24 @@ fn write_pt_params(
     fmax: Vec3,
     n: u32,
     samples: u32,
+    cam: &Camera,
 ) {
     let mut d = [0u8; 256];
     wu(&mut d, 0, w);
     wu(&mut d, 4, h);
     wu(&mut d, 8, sample);
     wf(&mut d, 16, sample as f32 / samples.max(1) as f32);
-    let eye = Vec3::new(0.0, 0.2, 3.2);
+    let eye = cam.eye();
+    let (fwd, up, right) = cam.basis();
     wf(&mut d, 32, eye.x);
     wf(&mut d, 36, eye.y);
     wf(&mut d, 40, eye.z);
-    let fwd = Vec3::new(0.0, -0.15, -1.0).normalized();
     wf(&mut d, 48, fwd.x);
     wf(&mut d, 52, fwd.y);
     wf(&mut d, 56, fwd.z);
-    wf(&mut d, 64, 0.0);
-    wf(&mut d, 68, 1.0);
-    wf(&mut d, 72, 0.0);
-    let right = fwd.cross(Vec3::new(0.0, 1.0, 0.0)).normalized();
+    wf(&mut d, 64, up.x);
+    wf(&mut d, 68, up.y);
+    wf(&mut d, 72, up.z);
     wf(&mut d, 80, right.x);
     wf(&mut d, 84, right.y);
     wf(&mut d, 88, right.z);

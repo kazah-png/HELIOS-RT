@@ -33,7 +33,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        # --all-targets compiles the binary crate as a test harness (no main),
+        # so windowed methods surface as dead_code; allow only that lint.
+        run: cargo clippy --all-targets -- -D warnings -A dead_code
 
       - name: Build (debug)
         run: cargo build
