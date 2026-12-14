@@ -11,10 +11,10 @@ in this repo.
 </p>
 
 <p align="center">
-  <img src="examples/preview_v0.5.png" width="480"
-       alt="HELIOS-RT 0.5 preview: spectral Cornell box with orbital camera and volumetric flame"/>
+  <img src="examples/preview_v0.6.png" width="480"
+       alt="HELIOS-RT 0.6 preview: cleaned spectral Cornell box"/>
   <br/>
-  <em>v0.5 — spectral Cornell box, orbitable camera, live volumetric flame.</em>
+  <em>v0.6 — spectral Cornell box with damped specular fireflies.</em>
 </p>
 
 <p align="center">

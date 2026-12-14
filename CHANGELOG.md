@@ -4,6 +4,14 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-14
+
+### Changed
+- Lowered the per-sample radiance clamp (6 → 2.5): the prism's specular caustics
+  on the floor produced persistent fireflies; clamping them makes flat surfaces
+  (floor and back wall) converge to a clean look.
+- Example render updated (`examples/preview_v0.6.png`).
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

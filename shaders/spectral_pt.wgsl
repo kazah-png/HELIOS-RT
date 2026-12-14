@@ -286,7 +286,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 
     var rad = trace(lk, params.cam_pos, dir);
     // clamp this sample's radiance to tame specular fireflies
-    rad = min(rad, vec3<f32>(6.0));
+    rad = min(rad, vec3<f32>(2.5));
 
     let prev = out_img[idx];
     out_img[idx] = prev + vec4<f32>(rad, 1.0);
