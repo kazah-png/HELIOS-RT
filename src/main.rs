@@ -491,6 +491,7 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
     use winit::application::ApplicationHandler;
     use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::keyboard::Key;
     use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
     use winit::window::{Window, WindowId};
 
@@ -507,6 +508,8 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
         camera: Camera,
         cursor_down: bool,
         last_cur: Option<(f32, f32)>,
+        paused: bool,
+        acc_total: u32,
         running: bool,
     }
 
@@ -561,6 +564,9 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
                 "HELIOS-RT: adapter {} — interactive viewer, {}x{}, fluid animating",
                 ctx.adapter_info.name, w, h
             );
+            println!(
+                "  controls: drag = orbit | wheel = zoom | P = pause/refine | R = capture PNG"
+            );
             self.instance = Some(instance);
             self.ctx = Some(ctx);
             self.rig = Some(rig);
@@ -611,6 +617,27 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
                         w.request_redraw();
                     }
                 }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if event.state == ElementState::Pressed {
+                        if let Key::Character(c) = &event.logical_key {
+                            match c.to_ascii_lowercase().as_str() {
+                                "p" => {
+                                    self.paused = !self.paused;
+                                    println!(
+                                        "HELIOS-RT: {}",
+                                        if self.paused {
+                                            "paused — accumulating samples (P to resume)"
+                                        } else {
+                                            "resumed — fluid animating"
+                                        }
+                                    );
+                                }
+                                "r" => self.capture(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 WindowEvent::MouseInput {
                     state,
                     button: MouseButton::Left,
@@ -655,22 +682,35 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
                 None => return,
             };
 
-            // advance the fluid a few steps so the smoke/fire visibly evolves
-            let advance = 3u32;
-            for _ in 0..advance {
-                solver.step(ctx);
-            }
-            solver.sync_to_a(ctx);
-
-            // reset the accumulator and re-trace a fresh batch for this frame
             let batch = 6u32;
             let cam = self.camera;
-            rig.reset(ctx);
-            for k in 0..batch {
-                rig.step(ctx, &cam, k, batch);
+            if self.paused {
+                // frozen fluid; keep accumulating samples so the image refines
+                for k in 0..batch {
+                    rig.step(ctx, &cam, self.acc_total + k, self.acc_total + batch);
+                }
+                self.acc_total += batch;
+            } else {
+                // advance the fluid a few steps so the smoke/fire visibly evolves
+                let advance = 3u32;
+                for _ in 0..advance {
+                    solver.step(ctx);
+                }
+                solver.sync_to_a(ctx);
+                // reset the accumulator and re-trace a fresh batch for this frame
+                rig.reset(ctx);
+                for k in 0..batch {
+                    rig.step(ctx, &cam, k, batch);
+                }
+                self.acc_total = batch;
             }
 
-            presenter.update(ctx, rig.w, rig.h, batch);
+            presenter.update(
+                ctx,
+                rig.w,
+                rig.h,
+                if self.paused { self.acc_total } else { batch },
+            );
 
             let frame = match surface.get_current_texture() {
                 Ok(f) => f,
@@ -684,6 +724,20 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
                 .create_view(&wgpu::TextureViewDescriptor::default());
             presenter.draw(ctx, &view, true);
             frame.present();
+        }
+
+        /// Read the accumulated image back and write it as a tone-mapped PNG.
+        fn capture(&self) {
+            if let (Some(ctx), Some(rig)) = (&self.ctx, &self.rig) {
+                let out_bytes = (rig.w as u64) * (rig.h as u64) * 4 * 4;
+                let data = gpu::context::read_buffer_blocking(ctx, &rig.out_img, out_bytes);
+                let accum: &[f32] = bytemuck::cast_slice(&data);
+                let path = format!("helios_capture_{}.png", self.acc_total);
+                match export::accumulate_to_png(accum, rig.w, rig.h, self.acc_total.max(1), &path) {
+                    Ok(()) => println!("HELIOS-RT: saved {path} ({})", self.acc_total),
+                    Err(e) => eprintln!("HELIOS-RT: capture failed: {e}"),
+                }
+            }
         }
     }
 
@@ -700,6 +754,8 @@ fn run_windowed(opts: Opts) -> Result<(), String> {
         camera: Camera::default(),
         cursor_down: false,
         last_cur: None,
+        paused: false,
+        acc_total: 0,
         running: false,
     };
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;

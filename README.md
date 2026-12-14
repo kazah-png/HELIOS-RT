@@ -77,8 +77,8 @@ Opens a window and refines the spectral image progressively on the swapchain
 (8 samples per redraw). The image resets and re-accumulates every redraw as the
 fluid animates. Close the window to exit.
 
-**Camera controls:** drag with the left button to orbit, scroll the wheel to
-zoom.
+**Controls:** drag with the left button to orbit, scroll the wheel to zoom,
+**P** to pause the fluid and keep refining samples, **R** to save a capture PNG.
 
 ### Headless render (verified path)
 

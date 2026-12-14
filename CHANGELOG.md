@@ -4,6 +4,14 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- Viewer hotkeys: **P** pauses the fluid so the image keeps accumulating (refines
+  with no reset), **R** reads the accumulated float image back and writes a
+  tone-mapped PNG (`helios_capture_<samples>.png`) — a real-time path to a clean
+  still straight from the window.
+
 ## [0.6.0] - 2026-12-14
 
 ### Changed
