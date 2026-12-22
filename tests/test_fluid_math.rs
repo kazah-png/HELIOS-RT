@@ -51,16 +51,16 @@ fn initial_velocity() -> Grid {
     let mut u: Grid = Box::new([[[[0.0f32; 3]; N]; N]; N]);
     let c = N as f32 / 2.0;
     let sigma = N as f32 / 8.0;
-    for z in 2..N - 2 {
-        for y in 2..N - 2 {
-            for x in 2..N - 2 {
+    for (z, plane) in u.iter_mut().enumerate().take(N - 2).skip(2) {
+        for (y, row) in plane.iter_mut().enumerate().take(N - 2).skip(2) {
+            for (x, cell) in row.iter_mut().enumerate().take(N - 2).skip(2) {
                 let dx = (x as f32) - c;
                 let dy = (y as f32) - c;
                 let dz = (z as f32) - c;
                 let r2 = dx * dx + dy * dy + dz * dz;
                 let phi = (-r2 / (2.0 * sigma * sigma)).exp();
                 let inv = 1.0 / (sigma * sigma);
-                u[z][y][x] = [-phi * dx * inv, -phi * dy * inv, -phi * dz * inv];
+                *cell = [-phi * dx * inv, -phi * dy * inv, -phi * dz * inv];
             }
         }
     }
@@ -108,12 +108,12 @@ fn project(u: &mut Grid, iterations: usize, h: f32) -> (f64, f64) {
         std::mem::swap(&mut p, &mut q);
     }
     // Subtract central gradient of the converged pressure.
-    for z in M..N - M {
-        for y in M..N - M {
-            for x in M..N - M {
-                u[z][y][x][0] -= 0.5 * (pcell(&p, z, y, x + 1) - pcell(&p, z, y, x - 1));
-                u[z][y][x][1] -= 0.5 * (pcell(&p, z, y + 1, x) - pcell(&p, z, y - 1, x));
-                u[z][y][x][2] -= 0.5 * (pcell(&p, z + 1, y, x) - pcell(&p, z - 1, y, x));
+    for (z, plane) in u.iter_mut().enumerate().take(N - M).skip(M) {
+        for (y, row) in plane.iter_mut().enumerate().take(N - M).skip(M) {
+            for (x, cell) in row.iter_mut().enumerate().take(N - M).skip(M) {
+                cell[0] -= 0.5 * (pcell(&p, z, y, x + 1) - pcell(&p, z, y, x - 1));
+                cell[1] -= 0.5 * (pcell(&p, z, y + 1, x) - pcell(&p, z, y - 1, x));
+                cell[2] -= 0.5 * (pcell(&p, z + 1, y, x) - pcell(&p, z - 1, y, x));
             }
         }
     }

@@ -4,6 +4,14 @@ All notable changes to HELIOS-RT are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Restore the strict Clippy check for the CPU-side fluid test fixtures by
+  iterating over mutable cells with their original coordinates. The visited
+  cells, expressions, boundary ranges, tolerances and assertions are unchanged;
+  the renderer, shaders and solver implementation are untouched.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added
