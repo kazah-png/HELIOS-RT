@@ -91,6 +91,12 @@ cargo run --release -- --headless \
     --width 512 --height 512 --samples 3000 --frames 1 --grid 32 --out preview.png
 ```
 
+The CPU-side PNG writer checks the exact RGBA accumulation size and
+finite RGB sums before opening the output. Invalid image buffers return
+an error without replacing an existing capture. PNG regression tests
+decode actual output files and run without a GPU; they do not validate
+the GPU rendering pipeline.
+
 ### CLI options
 
 | Flag | Default | Description |

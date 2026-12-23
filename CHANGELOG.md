@@ -7,6 +7,13 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Validate CPU PNG export before writing: zero dimensions, an overflowing
+  or mismatched RGBA buffer length, and nonfinite RGB sums now return
+  descriptive errors instead of panicking or silently emitting bad pixels.
+  Finite extreme HDR samples use the existing filmic curve's asymptote
+  rather than overflowing its quadratic terms. Ordinary RGB transfer,
+  averaging and ignored alpha are unchanged. Five GPU-free tests reopen
+  actual PNGs to check pixels and preserve existing captures on invalid input.
 - Restore the strict Clippy check for the CPU-side fluid test fixtures by
   iterating over mutable cells with their original coordinates. The visited
   cells, expressions, boundary ranges, tolerances and assertions are unchanged;
