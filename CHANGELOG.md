@@ -7,6 +7,10 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Write PNG explicitly rather than inferring the format from the output
+  suffix. Extensionless captures and temporary filenames now work; a GPU-free
+  regression verifies the PNG signature, decoded pixels and identical bytes
+  across four filename forms.
 - Validate CPU PNG export before writing: zero dimensions, an overflowing
   or mismatched RGBA buffer length, and nonfinite RGB sums now return
   descriptive errors instead of panicking or silently emitting bad pixels.

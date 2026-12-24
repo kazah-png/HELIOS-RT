@@ -106,7 +106,7 @@ the GPU rendering pipeline.
 | `--samples` | `32` | Spectral samples per pixel (accumulation passes). |
 | `--frames` | `4` | Fluid solver steps to advance before tracing. |
 | `--grid` | `24` | Fluid grid resolution `N³` (e.g. `32` → `32×32×32`). |
-| `--out` | `output.png` | Output PNG path. |
+| `--out` | `output.png` | Output path; the encoding is PNG regardless of filename suffix. |
 
 Running without `--headless` launches the `winit` interactive viewer.
 

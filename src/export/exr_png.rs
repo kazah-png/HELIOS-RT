@@ -1,7 +1,7 @@
 //! Image conversion and PNG export: ACES-inspired tone map and spectral sample
 //! integration to sRGB, written as a PNG.
 
-use image::{ImageBuffer, RgbImage};
+use image::{ImageBuffer, ImageFormat, RgbImage};
 
 /// ACES filmic-ish curve kept simple and monotonic.
 fn aces(x: f32) -> f32 {
@@ -21,6 +21,7 @@ fn aces(x: f32) -> f32 {
 /// This function averages RGB by the sample count (zero is treated as one).
 /// Alpha is ignored. Zero dimensions, impossible lengths and nonfinite RGB
 /// sums are rejected before creating or replacing the output file.
+/// The format is always PNG, regardless of the path suffix.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
     accum: &[f32],
@@ -65,7 +66,7 @@ pub fn accumulate_to_png(
     }
     let img: RgbImage =
         ImageBuffer::from_raw(width, height, rgb).ok_or("PNG RGB buffer shape mismatch")?;
-    img.save(path)
+    img.save_with_format(path, ImageFormat::Png)
         .map_err(|e| format!("png write {path}: {e}"))?;
     Ok(())
 }
@@ -140,6 +141,30 @@ mod tests {
             image.into_raw(),
             [0, 79, 244, 244, 0, 79, 79, 244, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn png_encoding_is_independent_of_the_output_path_suffix() {
+        let out = Output::new();
+        let accum = [0.25, 1.0, 0.0, 1.0];
+        let mut reference = None;
+        for filename in ["render.png", "capture", "capture.partial", "capture.PNG"] {
+            let path = out.0.join(filename);
+            accumulate_to_png(&accum, 1, 1, 1, path.to_str().unwrap()).unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(
+                image::guess_format(&bytes).unwrap(),
+                image::ImageFormat::Png
+            );
+            let pixels = image::load_from_memory(&bytes).unwrap().to_rgb8();
+            assert_eq!(pixels.dimensions(), (1, 1));
+            assert_eq!(pixels.into_raw(), [79, 244, 0]);
+            if let Some(expected) = &reference {
+                assert_eq!(&bytes, expected);
+            } else {
+                reference = Some(bytes);
+            }
+        }
     }
 
     #[test]
