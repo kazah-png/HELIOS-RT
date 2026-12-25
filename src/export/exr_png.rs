@@ -1,7 +1,9 @@
 //! Image conversion and PNG export: ACES-inspired tone map and spectral sample
 //! integration to sRGB, written as a PNG.
 
-use image::{ImageBuffer, ImageFormat, RgbImage};
+use image::{ImageBuffer, RgbImage};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 
 /// ACES filmic-ish curve kept simple and monotonic.
 fn aces(x: f32) -> f32 {
@@ -21,7 +23,9 @@ fn aces(x: f32) -> f32 {
 /// This function averages RGB by the sample count (zero is treated as one).
 /// Alpha is ignored. Zero dimensions, impossible lengths and nonfinite RGB
 /// sums are rejected before creating or replacing the output file.
-/// The format is always PNG, regardless of the path suffix.
+/// The format is always PNG, regardless of the path suffix. I/O failures
+/// (including the closing chunk and final flush) are returned; an I/O
+/// failure after opening the file may leave an incomplete capture.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
     accum: &[f32],
@@ -66,9 +70,22 @@ pub fn accumulate_to_png(
     }
     let img: RgbImage =
         ImageBuffer::from_raw(width, height, rgb).ok_or("PNG RGB buffer shape mismatch")?;
-    img.save_with_format(path, ImageFormat::Png)
-        .map_err(|e| format!("png write {path}: {e}"))?;
-    Ok(())
+    let file = File::create(path).map_err(|e| format!("png write {path}: {e}"))?;
+    write_png(BufWriter::new(file), &img).map_err(|e| format!("png write {path}: {e}"))
+}
+
+// The image crate's save_with_format uses png's writer but lets its Drop
+// implementation emit IEND. Drop cannot propagate a closing-chunk or
+// buffered-write error. Finish explicitly, with the same encoder settings.
+fn write_png<W: Write>(sink: W, img: &RgbImage) -> Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(sink, img.width(), img.height());
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Adaptive);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(img.as_raw())?;
+    writer.finish()
 }
 
 #[cfg(test)]
@@ -164,6 +181,90 @@ mod tests {
             } else {
                 reference = Some(bytes);
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct FaultingSink {
+        bytes: Vec<u8>,
+        limit: Option<usize>,
+        fail_flush: bool,
+    }
+
+    impl Write for FaultingSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let count = self.limit.map_or(data.len(), |limit| {
+                data.len().min(limit.saturating_sub(self.bytes.len()))
+            });
+            if count == 0 && !data.is_empty() {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            self.bytes.extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                Err(std::io::Error::other("injected flush failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn closing_chunk_and_final_flush_errors_are_reported() {
+        let img = RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let mut complete = Vec::new();
+        write_png(&mut complete, &img).unwrap();
+        // IEND consists of a 4-byte length, chunk type and CRC.
+        assert_eq!(
+            &complete[complete.len() - 12..complete.len() - 4],
+            b"\0\0\0\0IEND"
+        );
+        for cut in [0, 7, complete.len() - 12, complete.len() - 1] {
+            let mut sink = FaultingSink {
+                limit: Some(cut),
+                ..FaultingSink::default()
+            };
+            let err = write_png(&mut sink, &img).unwrap_err();
+            assert!(err.to_string().contains("injected write failure"), "{err}");
+            assert_eq!(sink.bytes, complete[..cut]);
+        }
+        let mut sink = FaultingSink {
+            limit: Some(0),
+            ..FaultingSink::default()
+        };
+        // All encoder writes fit in the buffer, so the first underlying
+        // write occurs only when finish flushes it.
+        assert!(write_png(BufWriter::with_capacity(4096, &mut sink), &img).is_err());
+        assert!(sink.bytes.is_empty());
+        let mut sink = FaultingSink {
+            fail_flush: true,
+            ..FaultingSink::default()
+        };
+        let err = write_png(BufWriter::new(&mut sink), &img).unwrap_err();
+        assert!(err.to_string().contains("injected flush failure"), "{err}");
+        assert_eq!(sink.bytes, complete);
+    }
+
+    #[test]
+    fn explicit_finish_keeps_the_previous_encoder_bytes() {
+        let mut seed = 0x5f23_714du32;
+        for (width, height) in [(1, 1), (2, 7), (7, 2), (64, 3), (129, 32)] {
+            let rgb = (0..width * height * 3)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect::<Vec<_>>();
+            let img = RgbImage::from_raw(width, height, rgb).unwrap();
+            let mut legacy = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut legacy, image::ImageFormat::Png).unwrap();
+            let mut explicit = Vec::new();
+            write_png(&mut explicit, &img).unwrap();
+            assert_eq!(explicit, legacy.into_inner());
+            assert_eq!(image::load_from_memory(&explicit).unwrap().to_rgb8(), img);
         }
     }
 

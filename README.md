@@ -93,9 +93,11 @@ cargo run --release -- --headless \
 
 The CPU-side PNG writer checks the exact RGBA accumulation size and
 finite RGB sums before opening the output. Invalid image buffers return
-an error without replacing an existing capture. PNG regression tests
-decode actual output files and run without a GPU; they do not validate
-the GPU rendering pipeline.
+an error without replacing an existing capture. The encoder explicitly
+finishes the PNG and checks the final flush; I/O failures after opening
+the destination are reported (they may leave an incomplete capture).
+PNG regression tests decode actual output files and run without a GPU;
+they do not validate the GPU rendering pipeline.
 
 ### CLI options
 

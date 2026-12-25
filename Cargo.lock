@@ -627,6 +627,7 @@ version = "0.7.0"
 dependencies = [
  "bytemuck",
  "image",
+ "png",
  "pollster",
  "rayon",
  "wgpu",

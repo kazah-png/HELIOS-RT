@@ -15,6 +15,7 @@ path = "src/main.rs"
 wgpu = "24"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+png = "0.18"
 winit = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
 rayon = "1"

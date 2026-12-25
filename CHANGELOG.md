@@ -7,6 +7,10 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Finish PNG encoding explicitly instead of relying on the encoder
+  destructor for the closing chunk and buffered writes. Late I/O errors
+  now reach the caller. Fault-injection tests cover the closing chunk and
+  final flush, and deterministic captures match the previous encoder.
 - Write PNG explicitly rather than inferring the format from the output
   suffix. Extensionless captures and temporary filenames now work; a GPU-free
   regression verifies the PNG signature, decoded pixels and identical bytes

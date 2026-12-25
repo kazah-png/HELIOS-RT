@@ -151,6 +151,12 @@ kind tag: `0` diffuse, `1` conductor, `2` dielectric (Cauchy), `3` emitter.
 1. divides the accumulator by `samples`,
 2. applies a monotonic **ACES-inspired** filmic tone curve,
 3. maps through the D65 adaptation factor,
-4. writes an 8-bit sRGB PNG with the `image` crate.
+4. writes an 8-bit sRGB PNG, using the existing `png` codec directly
+   to report errors from the closing chunk and final flush.
+
+The fast compression and adaptive filter settings match the previous
+`image` encoder. Invalid accumulation data is rejected before the file
+is opened. An I/O error after opening may leave an incomplete capture;
+there is no atomic replacement or disk-durability guarantee.
 
 A float EXR/PPM writer and a `winit` interactive viewer are planned follow-ups.
