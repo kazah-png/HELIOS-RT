@@ -94,8 +94,13 @@ cargo run --release -- --headless \
 The CPU-side PNG writer checks the exact RGBA accumulation size and
 finite RGB sums before opening the output. Invalid image buffers return
 an error without replacing an existing capture. The encoder explicitly
-finishes the PNG and checks the final flush; I/O failures after opening
-the destination are reported (they may leave an incomplete capture).
+finishes the PNG and checks the final flush in a uniquely created sibling
+staging file, then renames it over the destination. Encoding failures
+leave the previous capture untouched (or no capture if none existed);
+nonregular and read-only destinations are rejected. Successful replacement
+creates a new filesystem entry rather than preserving the previous file's
+identity or metadata. Stage cleanup on errors is best-effort; this is not
+a power-loss durability guarantee.
 PNG regression tests decode actual output files and run without a GPU;
 they do not validate the GPU rendering pipeline.
 

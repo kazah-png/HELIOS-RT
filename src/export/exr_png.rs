@@ -2,8 +2,10 @@
 //! integration to sRGB, written as a PNG.
 
 use image::{ImageBuffer, RgbImage};
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// ACES filmic-ish curve kept simple and monotonic.
 fn aces(x: f32) -> f32 {
@@ -24,8 +26,10 @@ fn aces(x: f32) -> f32 {
 /// Alpha is ignored. Zero dimensions, impossible lengths and nonfinite RGB
 /// sums are rejected before creating or replacing the output file.
 /// The format is always PNG, regardless of the path suffix. I/O failures
-/// (including the closing chunk and final flush) are returned; an I/O
-/// failure after opening the file may leave an incomplete capture.
+/// (including the closing chunk and final flush) are returned before
+/// publishing a staged file. The destination must be absent or a writable
+/// regular file; a successful rename replaces its directory entry.
+/// This does not promise persistence after a power loss.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
     accum: &[f32],
@@ -70,8 +74,83 @@ pub fn accumulate_to_png(
     }
     let img: RgbImage =
         ImageBuffer::from_raw(width, height, rgb).ok_or("PNG RGB buffer shape mismatch")?;
-    let file = File::create(path).map_err(|e| format!("png write {path}: {e}"))?;
-    write_png(BufWriter::new(file), &img).map_err(|e| format!("png write {path}: {e}"))
+    publish_capture(Path::new(path), |sink| {
+        write_png(sink, &img).map_err(io::Error::other)
+    })
+    .map_err(|e| format!("png write {path}: {e}"))
+}
+
+struct StagedCapture(Option<PathBuf>);
+
+impl Drop for StagedCapture {
+    fn drop(&mut self) {
+        // Never delete the destination or another file to make room.
+        // Cleanup is best-effort if the filesystem itself has failed.
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_stage(path: &Path) -> io::Result<(StagedCapture, File)> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing capture filename"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    for _ in 0..128 {
+        let candidate = format!(
+            ".helios-png-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        // A caller may choose any suffix or even a temporary-looking
+        // filename. Do not create their destination as the stage.
+        if name.to_string_lossy().eq_ignore_ascii_case(&candidate) {
+            continue;
+        }
+        let stage = parent.join(candidate);
+        match OpenOptions::new().write(true).create_new(true).open(&stage) {
+            Ok(file) => return Ok((StagedCapture(Some(stage)), file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other(
+        "cannot allocate a unique PNG staging file",
+    ))
+}
+
+fn validate_destination(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => Err(io::Error::other(
+            "capture destination must be a writable regular file",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn publish_capture(
+    path: &Path,
+    encode: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    validate_destination(path)?;
+    // The staging name shares the destination directory/filesystem.
+    // Close the handle before renaming (also required on some Windows
+    // filesystems), and never unlink the previous capture first.
+    let (mut stage, file) = create_stage(path)?;
+    let mut sink = BufWriter::new(file);
+    encode(&mut sink)?;
+    sink.flush()?;
+    drop(sink);
+    validate_destination(path)?;
+    fs::rename(stage.0.as_ref().expect("stage exists"), path)?;
+    // The stage no longer exists. Disarm cleanup rather than attempting
+    // to remove a name that another process might now reuse.
+    stage.0 = None;
+    Ok(())
 }
 
 // The image crate's save_with_format uses png's writer but lets its Drop
@@ -91,8 +170,6 @@ fn write_png<W: Write>(sink: W, img: &RgbImage) -> Result<(), png::EncodingError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Output(PathBuf);
 
@@ -266,6 +343,97 @@ mod tests {
             assert_eq!(explicit, legacy.into_inner());
             assert_eq!(image::load_from_memory(&explicit).unwrap().to_rgb8(), img);
         }
+    }
+
+    #[test]
+    fn staging_preserves_old_or_absent_capture_until_complete() {
+        let out = Output::new();
+        let path = out.path();
+        let img = RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let mut complete = Vec::new();
+        write_png(&mut complete, &img).unwrap();
+        for previous in [None, Some(b"previous capture".as_slice())] {
+            if let Some(bytes) = previous {
+                fs::write(&path, bytes).unwrap();
+            }
+            // Fail after bytes really reached the staging file.
+            let error = publish_capture(&path, |sink| {
+                sink.write_all(&complete[..complete.len() - 12])?;
+                sink.flush()?;
+                assert_eq!(fs::read(&path).ok().as_deref(), previous);
+                Err(io::Error::other("injected late encoding failure"))
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("injected late encoding failure"));
+            assert_eq!(fs::read(&path).ok().as_deref(), previous);
+            assert_eq!(
+                fs::read_dir(&out.0).unwrap().count(),
+                usize::from(previous.is_some())
+            );
+
+            publish_capture(&path, |sink| {
+                write_png(sink, &img).map_err(io::Error::other)?;
+                assert_eq!(fs::read(&path).ok().as_deref(), previous);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), complete);
+            assert_eq!(out.pixels(), img);
+            assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_publication_and_nonregular_destination_leave_no_stage() {
+        let out = Output::new();
+        let path = out.path();
+        // Destination appears as a directory during encoding. Publication
+        // must fail without deleting it or any existing contents.
+        let error = publish_capture(&path, |sink| {
+            sink.write_all(b"staged bytes")?;
+            fs::create_dir(&path)?;
+            fs::write(path.join("keep"), b"keep")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("regular file"));
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+        assert!(publish_capture(&path, |_| panic!("directory accepted")).is_err());
+        let missing_parent = out.0.join("missing").join("output.png");
+        assert!(publish_capture(&missing_parent, |_| panic!("missing parent accepted")).is_err());
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_read_only_existing_capture_before_encoding() {
+        let out = Output::new();
+        let path = out.path();
+        fs::write(&path, b"keep original").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).unwrap();
+        let result = publish_capture(&path, |_| panic!("read-only capture accepted"));
+        // Reset before assertions so cleanup also works on Windows.
+        fs::set_permissions(&path, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep original");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_destinations_without_touching_the_target() {
+        let out = Output::new();
+        let actual = out.0.join("target");
+        fs::write(&actual, b"keep target").unwrap();
+        std::os::unix::fs::symlink(&actual, out.path()).unwrap();
+        assert!(out.save(&[0.0; 4], 1, 1, 1).is_err());
+        assert_eq!(fs::read(&actual).unwrap(), b"keep target");
+        assert!(fs::symlink_metadata(out.path()).unwrap().is_symlink());
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 2);
     }
 
     #[test]

@@ -7,6 +7,13 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Stage PNG encoding in a uniquely created sibling file and publish only
+  after successful finish and flush. Failed encoding no longer truncates
+  an existing capture or creates a partial new one; failed publication
+  cleans up its own staging file where possible. Regular writable file
+  destinations remain replaceable, while nonregular/read-only destinations
+  are rejected. GPU-free tests verify actual replacement, late failure,
+  destination changes and symlink rejection on Unix.
 - Finish PNG encoding explicitly instead of relying on the encoder
   destructor for the closing chunk and buffered writes. Late I/O errors
   now reach the caller. Fault-injection tests cover the closing chunk and
