@@ -99,8 +99,12 @@ staging file, then renames it over the destination. Encoding failures
 leave the previous capture untouched (or no capture if none existed);
 nonregular and read-only destinations are rejected. Successful replacement
 creates a new filesystem entry rather than preserving the previous file's
-identity or metadata. Stage cleanup on errors is best-effort; this is not
-a power-loss durability guarantee.
+identity. On Unix an existing capture is staged with owner-only access,
+then the last observed ordinary permission bits are applied to the open
+staging file before replacing it. New captures retain the normal creation
+mode and umask. Ownership, special mode bits, ACLs and other metadata are
+not copied. Stage cleanup on errors is best-effort; this is not a guarantee
+against concurrent path changes or power loss.
 PNG regression tests decode actual output files and run without a GPU;
 they do not validate the GPU rendering pipeline.
 

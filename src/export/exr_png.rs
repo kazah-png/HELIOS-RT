@@ -4,6 +4,8 @@
 use image::{ImageBuffer, RgbImage};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -29,7 +31,10 @@ fn aces(x: f32) -> f32 {
 /// (including the closing chunk and final flush) are returned before
 /// publishing a staged file. The destination must be absent or a writable
 /// regular file; a successful rename replaces its directory entry.
-/// This does not promise persistence after a power loss.
+/// On Unix, replacing an existing capture uses private staging and retains
+/// its last observed ordinary mode bits, not ownership, special bits or ACLs.
+/// A new file keeps the normal creation mode. This does not promise
+/// persistence after a power loss or protection from concurrent path changes.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
     accum: &[f32],
@@ -92,7 +97,7 @@ impl Drop for StagedCapture {
     }
 }
 
-fn create_stage(path: &Path) -> io::Result<(StagedCapture, File)> {
+fn create_stage(path: &Path, _replacing: bool) -> io::Result<(StagedCapture, File)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let name = path
         .file_name()
@@ -110,7 +115,16 @@ fn create_stage(path: &Path) -> io::Result<(StagedCapture, File)> {
             continue;
         }
         let stage = parent.join(candidate);
-        match OpenOptions::new().write(true).create_new(true).open(&stage) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // A prior capture may be private even when the process umask
+        // normally allows group/other reads. Do not expose a partial
+        // replacement under the staging name.
+        #[cfg(unix)]
+        if _replacing {
+            options.mode(0o600);
+        }
+        match options.open(&stage) {
             Ok(file) => return Ok((StagedCapture(Some(stage)), file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -121,13 +135,13 @@ fn create_stage(path: &Path) -> io::Result<(StagedCapture, File)> {
     ))
 }
 
-fn validate_destination(path: &Path) -> io::Result<()> {
+fn validate_destination(path: &Path) -> io::Result<Option<fs::Permissions>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.permissions().readonly() => Err(io::Error::other(
             "capture destination must be a writable regular file",
         )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) => Ok(Some(meta.permissions())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -136,16 +150,24 @@ fn publish_capture(
     path: &Path,
     encode: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
-    validate_destination(path)?;
+    let existing = validate_destination(path)?;
     // The staging name shares the destination directory/filesystem.
     // Close the handle before renaming (also required on some Windows
     // filesystems), and never unlink the previous capture first.
-    let (mut stage, file) = create_stage(path)?;
+    let (mut stage, file) = create_stage(path, existing.is_some())?;
     let mut sink = BufWriter::new(file);
     encode(&mut sink)?;
     sink.flush()?;
+    let _final_permissions = validate_destination(path)?;
+    // Apply permissions to the open stage, not to the existing capture or
+    // an independently resolved pathname. A chmod failure still aborts
+    // publication. Never propagate setuid/setgid/sticky bits.
+    #[cfg(unix)]
+    if let Some(permissions) = _final_permissions {
+        sink.get_ref()
+            .set_permissions(fs::Permissions::from_mode(permissions.mode() & 0o777))?;
+    }
     drop(sink);
-    validate_destination(path)?;
     fs::rename(stage.0.as_ref().expect("stage exists"), path)?;
     // The stage no longer exists. Disarm cleanup rather than attempting
     // to remove a name that another process might now reuse.
@@ -421,6 +443,108 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"keep original");
         assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_mode_and_keeps_staging_private() {
+        let out = Output::new();
+        let path = out.path();
+        let img = RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        let mut complete = Vec::new();
+        write_png(&mut complete, &img).unwrap();
+        for mode in [0o600, 0o640, 0o660, 0o664, 0o666, 0o700, 0o1600] {
+            fs::write(&path, b"old capture").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let observed = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            publish_capture(&path, |sink| {
+                // Inspect the live file descriptor rather than trusting
+                // the default umask or the name of the temporary file.
+                assert_eq!(sink.get_ref().metadata()?.permissions().mode() & 0o077, 0);
+                sink.write_all(&complete[..complete.len() - 12])?;
+                sink.flush()?;
+                assert_eq!(fs::read(&path)?, b"old capture");
+                assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, observed);
+                sink.write_all(&complete[complete.len() - 12..])?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                mode & 0o777
+            );
+            assert_eq!(fs::read(&path).unwrap(), complete);
+            assert_eq!(out.pixels(), img);
+            assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_replacement_preserves_mode_and_latest_valid_mode_is_used() {
+        let out = Output::new();
+        let path = out.path();
+        fs::write(&path, b"original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let error = publish_capture(&path, |sink| {
+            sink.write_all(b"partial replacement")?;
+            sink.flush()?;
+            assert_eq!(sink.get_ref().metadata()?.permissions().mode() & 0o077, 0);
+            Err(io::Error::other("late error"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("late error"));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+
+        // A change to a still-writable mode before the last validation
+        // must not be overwritten with a stale initial mode.
+        publish_capture(&path, |sink| {
+            sink.write_all(b"complete replacement")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete replacement");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // A transition to read-only still prevents publication.
+        assert!(publish_capture(&path, |sink| {
+            sink.write_all(b"discard")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"complete replacement");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_capture_uses_normal_creation_mode() {
+        let out = Output::new();
+        let control = out.0.join("control");
+        fs::write(&control, b"control").unwrap();
+        let mode = fs::metadata(&control).unwrap().permissions().mode() & 0o777;
+        out.save(&[0.0; 4], 1, 1, 1).unwrap();
+        assert_eq!(
+            fs::metadata(out.path()).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert_eq!(out.pixels().dimensions(), (1, 1));
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 2);
     }
 
     #[cfg(unix)]

@@ -7,6 +7,13 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Retain the last observed ordinary Unix permission bits when replacing
+  a PNG capture, without exposing incomplete replacements to group or
+  other users under the staging name. A permission-setting failure aborts
+  publication; new capture creation modes remain unchanged. CPU-only
+  tests cover private staging, permission preservation, late errors,
+  special-bit exclusion and a mode change before publication. Ownership
+  and ACLs are not copied.
 - Stage PNG encoding in a uniquely created sibling file and publish only
   after successful finish and flush. Failed encoding no longer truncates
   an existing capture or creates a partial new one; failed publication
