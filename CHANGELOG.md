@@ -7,6 +7,13 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Reject detected PNG destination changes during encoding instead of
+  replacing a newly appeared, removed or modified capture. Compare
+  existence, length, available modification time and Unix device/inode
+  identity before publishing; ordinary permission changes still use
+  the final checked mode. Three GPU-free fault-injection tests cover
+  these observations and staging cleanup. This remains a best-effort
+  check, not an atomic path lease.
 - Retain the last observed ordinary Unix permission bits when replacing
   a PNG capture, without exposing incomplete replacements to group or
   other users under the staging name. A permission-setting failure aborts

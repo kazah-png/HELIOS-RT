@@ -5,7 +5,7 @@ use image::{ImageBuffer, RgbImage};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -33,8 +33,10 @@ fn aces(x: f32) -> f32 {
 /// regular file; a successful rename replaces its directory entry.
 /// On Unix, replacing an existing capture uses private staging and retains
 /// its last observed ordinary mode bits, not ownership, special bits or ACLs.
-/// A new file keeps the normal creation mode. This does not promise
-/// persistence after a power loss or protection from concurrent path changes.
+/// A new file keeps the normal creation mode. If the destination appears,
+/// disappears or its observed identity/content metadata changes during
+/// encoding, publication is rejected. This is a best-effort comparison,
+/// not an atomic path lease or a promise of persistence after power loss.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
     accum: &[f32],
@@ -135,14 +137,40 @@ fn create_stage(path: &Path, _replacing: bool) -> io::Result<(StagedCapture, Fil
     ))
 }
 
-fn validate_destination(path: &Path) -> io::Result<Option<fs::Permissions>> {
+fn validate_destination(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.permissions().readonly() => Err(io::Error::other(
             "capture destination must be a writable regular file",
         )),
-        Ok(meta) => Ok(Some(meta.permissions())),
+        Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+// Do not publish over a different file or recreate a removed destination
+// just because the path still passes the regular-file check. This comparison
+// deliberately excludes permissions: an ordinary mode change is handled
+// by the final validation and permission-preserving replacement.
+fn destination_unchanged(before: Option<&fs::Metadata>, after: Option<&fs::Metadata>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(before), Some(after)) => {
+            #[cfg(unix)]
+            if before.dev() != after.dev() || before.ino() != after.ino() {
+                return false;
+            }
+            if before.len() != after.len() {
+                return false;
+            }
+            // Some filesystems cannot supply a modification timestamp.
+            // Compare it when both observations are available.
+            match (before.modified(), after.modified()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => true,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -158,14 +186,20 @@ fn publish_capture(
     let mut sink = BufWriter::new(file);
     encode(&mut sink)?;
     sink.flush()?;
-    let _final_permissions = validate_destination(path)?;
+    let final_destination = validate_destination(path)?;
+    if !destination_unchanged(existing.as_ref(), final_destination.as_ref()) {
+        return Err(io::Error::other(
+            "capture destination changed during encoding",
+        ));
+    }
     // Apply permissions to the open stage, not to the existing capture or
     // an independently resolved pathname. A chmod failure still aborts
     // publication. Never propagate setuid/setgid/sticky bits.
     #[cfg(unix)]
-    if let Some(permissions) = _final_permissions {
-        sink.get_ref()
-            .set_permissions(fs::Permissions::from_mode(permissions.mode() & 0o777))?;
+    if let Some(metadata) = final_destination {
+        sink.get_ref().set_permissions(fs::Permissions::from_mode(
+            metadata.permissions().mode() & 0o777,
+        ))?;
     }
     drop(sink);
     fs::rename(stage.0.as_ref().expect("stage exists"), path)?;
@@ -426,6 +460,102 @@ mod tests {
         let missing_parent = out.0.join("missing").join("output.png");
         assert!(publish_capture(&missing_parent, |_| panic!("missing parent accepted")).is_err());
         assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_new_or_removed_regular_destination_during_encoding() {
+        let out = Output::new();
+        let path = out.path();
+        let saved = out.0.join("saved");
+        let err = publish_capture(&path, |sink| {
+            sink.write_all(b"staged capture")?;
+            fs::write(&path, b"new capture")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during encoding"));
+        assert_eq!(fs::read(&path).unwrap(), b"new capture");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+
+        let err = publish_capture(&path, |sink| {
+            sink.write_all(b"new render")?;
+            fs::rename(&path, &saved)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during encoding"));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&saved).unwrap(), b"new capture");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_changed_length_or_modification_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let out = Output::new();
+        let path = out.path();
+        fs::write(&path, b"first").unwrap();
+        let err = publish_capture(&path, |sink| {
+            sink.write_all(b"staged")?;
+            fs::write(&path, b"longer capture")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during encoding"));
+        assert_eq!(fs::read(&path).unwrap(), b"longer capture");
+
+        let initial = UNIX_EPOCH + Duration::from_secs(1700000000);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(initial).unwrap();
+        drop(file);
+        let err = publish_capture(&path, |sink| {
+            sink.write_all(b"staged")?;
+            fs::write(&path, b"edited capture")?; // same byte length
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.set_modified(initial + Duration::from_secs(60))?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during encoding"));
+        assert_eq!(fs::read(&path).unwrap(), b"edited capture");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_different_inode_even_with_matching_length_and_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let out = Output::new();
+        let path = out.path();
+        let saved = out.0.join("saved");
+        let replacement = out.0.join("replacement");
+        let timestamp = UNIX_EPOCH + Duration::from_secs(1700000000);
+        for (target, bytes) in [
+            (&path, b"old".as_slice()),
+            (&replacement, b"new".as_slice()),
+        ] {
+            fs::write(target, bytes).unwrap();
+            let file = OpenOptions::new().write(true).open(target).unwrap();
+            file.set_modified(timestamp).unwrap();
+        }
+        let old = fs::metadata(&path).unwrap();
+        let other = fs::metadata(&replacement).unwrap();
+        assert_eq!(old.len(), other.len());
+        assert_eq!(old.modified().unwrap(), other.modified().unwrap());
+        assert_ne!((old.dev(), old.ino()), (other.dev(), other.ino()));
+        let err = publish_capture(&path, |sink| {
+            sink.write_all(b"staged")?;
+            fs::rename(&path, &saved)?;
+            fs::rename(&replacement, &path)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during encoding"));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&saved).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 2);
     }
 
     #[test]

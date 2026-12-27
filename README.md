@@ -97,14 +97,18 @@ an error without replacing an existing capture. The encoder explicitly
 finishes the PNG and checks the final flush in a uniquely created sibling
 staging file, then renames it over the destination. Encoding failures
 leave the previous capture untouched (or no capture if none existed);
-nonregular and read-only destinations are rejected. Successful replacement
+nonregular and read-only destinations are rejected. Publication also
+rejects detected changes while encoding: an appearing or disappearing
+destination, a different file identity on Unix, or changed length or
+available modification time. Successful replacement
 creates a new filesystem entry rather than preserving the previous file's
 identity. On Unix an existing capture is staged with owner-only access,
 then the last observed ordinary permission bits are applied to the open
 staging file before replacing it. New captures retain the normal creation
 mode and umask. Ownership, special mode bits, ACLs and other metadata are
-not copied. Stage cleanup on errors is best-effort; this is not a guarantee
-against concurrent path changes or power loss.
+not copied. Stage cleanup and destination comparison are best-effort;
+there is no atomic path lease, no guarantee against every concurrent
+change, and no power-loss durability guarantee.
 PNG regression tests decode actual output files and run without a GPU;
 they do not validate the GPU rendering pipeline.
 
