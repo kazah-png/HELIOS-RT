@@ -106,7 +106,11 @@ identity. On Unix an existing capture is staged with owner-only access,
 then the last observed ordinary permission bits are applied to the open
 staging file before replacing it. New captures retain the normal creation
 mode and umask. Ownership, special mode bits, ACLs and other metadata are
-not copied. Stage cleanup and destination comparison are best-effort;
+not copied. Before publication the staged pathname is checked against
+the still-open file and its original identity (Unix device/inode,
+otherwise available creation time as a weaker indicator), length and
+available modification time. Cleanup skips a detected substituted or
+nonregular staging entry. Stage and destination comparisons are best-effort;
 there is no atomic path lease, no guarantee against every concurrent
 change, and no power-loss durability guarantee.
 PNG regression tests decode actual output files and run without a GPU;

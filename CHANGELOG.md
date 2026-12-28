@@ -7,6 +7,13 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Check that the closed-on-publish PNG staging name still refers to the
+  file created for encoding, comparing the original entry and the live
+  descriptor before rename. Skip cleanup of detected substituted entries.
+  Unix uses device/inode; other platforms have a weaker creation-time
+  check. Three CPU-only Unix regressions cover removed and replaced
+  stages, same-length/same-time replacements, symlinks, and late errors.
+  This is best-effort rather than an atomic path lease.
 - Reject detected PNG destination changes during encoding instead of
   replacing a newly appeared, removed or modified capture. Compare
   existence, length, available modification time and Unix device/inode

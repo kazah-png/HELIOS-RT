@@ -35,7 +35,9 @@ fn aces(x: f32) -> f32 {
 /// its last observed ordinary mode bits, not ownership, special bits or ACLs.
 /// A new file keeps the normal creation mode. If the destination appears,
 /// disappears or its observed identity/content metadata changes during
-/// encoding, publication is rejected. This is a best-effort comparison,
+/// encoding, publication is rejected. A changed staging entry is also
+/// rejected when detectable, and cleanup checks ownership of its name.
+/// These are best-effort comparisons,
 /// not an atomic path lease or a promise of persistence after power loss.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
@@ -87,13 +89,59 @@ pub fn accumulate_to_png(
     .map_err(|e| format!("png write {path}: {e}"))
 }
 
-struct StagedCapture(Option<PathBuf>);
+struct StagedCapture {
+    path: Option<PathBuf>,
+    created: fs::Metadata,
+}
+
+// The entry must still denote the file we created, not just another
+// ordinary file at the temporary name. Unix supplies device/inode;
+// elsewhere the creation timestamp is only a best-effort discriminator.
+fn same_stage_entry(original: &fs::Metadata, observed: &fs::Metadata) -> bool {
+    if !observed.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        original.dev() == observed.dev() && original.ino() == observed.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        match (original.created(), observed.created()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl StagedCapture {
+    fn check(&self, file: &File) -> io::Result<()> {
+        let path = self.path.as_ref().expect("stage exists");
+        let entry = fs::symlink_metadata(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("capture staging entry unavailable: {error}"),
+            )
+        })?;
+        let open = file.metadata()?;
+        if !same_stage_entry(&self.created, &entry)
+            || !destination_unchanged(Some(&open), Some(&entry))
+        {
+            return Err(io::Error::other(
+                "capture staging entry changed during encoding",
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl Drop for StagedCapture {
     fn drop(&mut self) {
-        // Never delete the destination or another file to make room.
-        // Cleanup is best-effort if the filesystem itself has failed.
-        if let Some(path) = &self.0 {
+        // Cleanup is best-effort. In particular, do not unlink a replacement
+        // directory entry merely because its name matches our old stage.
+        if let Some(path) = self.path.as_ref().filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|entry| same_stage_entry(&self.created, &entry))
+        }) {
             let _ = fs::remove_file(path);
         }
     }
@@ -127,7 +175,16 @@ fn create_stage(path: &Path, _replacing: bool) -> io::Result<(StagedCapture, Fil
             options.mode(0o600);
         }
         match options.open(&stage) {
-            Ok(file) => return Ok((StagedCapture(Some(stage)), file)),
+            Ok(file) => {
+                let created = file.metadata()?;
+                return Ok((
+                    StagedCapture {
+                        path: Some(stage),
+                        created,
+                    },
+                    file,
+                ));
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -201,11 +258,15 @@ fn publish_capture(
             metadata.permissions().mode() & 0o777,
         ))?;
     }
+    // Check the open descriptor against the final named staging entry
+    // after encoding and any mode update. Do not publish a substituted
+    // regular file or a symlink, even if the destination itself is unchanged.
+    stage.check(sink.get_ref())?;
     drop(sink);
-    fs::rename(stage.0.as_ref().expect("stage exists"), path)?;
+    fs::rename(stage.path.as_ref().expect("stage exists"), path)?;
     // The stage no longer exists. Disarm cleanup rather than attempting
     // to remove a name that another process might now reuse.
-    stage.0 = None;
+    stage.path = None;
     Ok(())
 }
 
@@ -556,6 +617,103 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(&saved).unwrap(), b"old");
         assert_eq!(fs::read_dir(&out.0).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    fn stage_path(directory: &Path) -> PathBuf {
+        let paths = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".helios-png-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 1);
+        paths[0].clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_replaced_stage_and_does_not_remove_foreign_entry() {
+        // Both normal completion and an encoder error leave an unrelated
+        // file alone, even when it has the same length and timestamps.
+        for fail in [false, true] {
+            let out = Output::new();
+            let path = out.path();
+            let saved = out.0.join("saved-stage");
+            fs::write(&path, b"previous").unwrap();
+            let error = publish_capture(&path, |sink| {
+                sink.write_all(b"staged")?;
+                sink.flush()?;
+                let temporary = stage_path(&out.0);
+                let timestamp = sink.get_ref().metadata()?.modified()?;
+                fs::rename(&temporary, &saved)?;
+                fs::write(&temporary, b"update")?;
+                File::options()
+                    .write(true)
+                    .open(&temporary)?
+                    .set_modified(timestamp)?;
+                if fail {
+                    Err(io::Error::other("injected late error"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains(if fail {
+                "late error"
+            } else {
+                "staging entry changed"
+            }));
+            assert_eq!(fs::read(&path).unwrap(), b"previous");
+            assert_eq!(fs::read(&saved).unwrap(), b"staged");
+            assert_eq!(fs::read(stage_path(&out.0)).unwrap(), b"update");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_replaced_stage_symlink_without_removing_it() {
+        let out = Output::new();
+        let path = out.path();
+        let target = out.0.join("target");
+        fs::write(&target, b"keep target").unwrap();
+        let error = publish_capture(&path, |sink| {
+            sink.write_all(b"staged")?;
+            sink.flush()?;
+            let temporary = stage_path(&out.0);
+            fs::remove_file(&temporary)?;
+            std::os::unix::fs::symlink(&target, &temporary)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("staging entry changed"));
+        assert!(!path.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"keep target");
+        assert!(fs::symlink_metadata(stage_path(&out.0))
+            .unwrap()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_missing_stage_without_recreating_it() {
+        let out = Output::new();
+        let path = out.path();
+        fs::write(&path, b"previous").unwrap();
+        let error = publish_capture(&path, |sink| {
+            sink.write_all(b"staged")?;
+            sink.flush()?;
+            fs::remove_file(stage_path(&out.0))?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("staging entry unavailable"));
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 1);
     }
 
     #[test]
