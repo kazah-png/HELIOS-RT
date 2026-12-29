@@ -7,6 +7,13 @@ All notable changes to HELIOS-RT are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Stage PNG writes in the initially resolved parent directory and recheck
+  the supplied parent resolution and directory identity before publication.
+  Stable directory aliases still work. If an alias changes or disappears,
+  reject publication and clean the original stage when reachable. Three
+  CPU-only Unix regressions cover stable aliases, retarget/removal on
+  successful and failed encoding, and same-path parent replacement.
+  This remains best-effort; a moved original directory may retain a stage.
 - Check that the closed-on-publish PNG staging name still refers to the
   file created for encoding, comparing the original entry and the live
   descriptor before rename. Skip cleanup of detected substituted entries.

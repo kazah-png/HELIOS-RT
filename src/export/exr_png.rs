@@ -37,7 +37,9 @@ fn aces(x: f32) -> f32 {
 /// disappears or its observed identity/content metadata changes during
 /// encoding, publication is rejected. A changed staging entry is also
 /// rejected when detectable, and cleanup checks ownership of its name.
-/// These are best-effort comparisons,
+/// Stage creation uses the initially resolved parent directory. A changed
+/// parent resolution or identity aborts publication; a stable directory
+/// alias is allowed. These are best-effort comparisons,
 /// not an atomic path lease or a promise of persistence after power loss.
 /// White balance toward D65 via a flat-spectrum adaptation factor.
 pub fn accumulate_to_png(
@@ -94,13 +96,10 @@ struct StagedCapture {
     created: fs::Metadata,
 }
 
-// The entry must still denote the file we created, not just another
-// ordinary file at the temporary name. Unix supplies device/inode;
-// elsewhere the creation timestamp is only a best-effort discriminator.
-fn same_stage_entry(original: &fs::Metadata, observed: &fs::Metadata) -> bool {
-    if !observed.is_file() {
-        return false;
-    }
+// Compare filesystem identities of two observed entries. Unix supplies
+// device/inode; elsewhere the creation timestamp is only a best-effort
+// discriminator, not a unique identifier.
+fn same_identity(original: &fs::Metadata, observed: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         original.dev() == observed.dev() && original.ino() == observed.ino()
@@ -111,6 +110,50 @@ fn same_stage_entry(original: &fs::Metadata, observed: &fs::Metadata) -> bool {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         }
+    }
+}
+
+fn same_stage_entry(original: &fs::Metadata, observed: &fs::Metadata) -> bool {
+    observed.is_file() && same_identity(original, observed)
+}
+
+// Resolve only the parent, never the final filename. Use this stable
+// spelling for staging and cleanup even if a caller-supplied parent
+// alias stops referring to it during encoding.
+struct CaptureParent {
+    supplied: PathBuf,
+    resolved: PathBuf,
+    original: fs::Metadata,
+}
+
+impl CaptureParent {
+    fn observe(path: &Path) -> io::Result<Self> {
+        let supplied = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let resolved = fs::canonicalize(&supplied)?;
+        let original = fs::symlink_metadata(&resolved)?;
+        if !original.is_dir() {
+            return Err(io::Error::other("capture parent must be a directory"));
+        }
+        Ok(Self {
+            supplied,
+            resolved,
+            original,
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let unchanged = fs::canonicalize(&self.supplied)
+            .is_ok_and(|resolved| resolved == self.resolved)
+            && fs::symlink_metadata(&self.resolved)
+                .is_ok_and(|entry| entry.is_dir() && same_identity(&self.original, &entry));
+        if !unchanged {
+            return Err(io::Error::other("capture parent changed during encoding"));
+        }
+        Ok(())
     }
 }
 
@@ -147,12 +190,11 @@ impl Drop for StagedCapture {
     }
 }
 
-fn create_stage(path: &Path, _replacing: bool) -> io::Result<(StagedCapture, File)> {
+fn create_stage(path: &Path, parent: &Path, _replacing: bool) -> io::Result<(StagedCapture, File)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("missing capture filename"))?;
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
     for _ in 0..128 {
         let candidate = format!(
             ".helios-png-{}-{}.tmp",
@@ -235,14 +277,18 @@ fn publish_capture(
     path: &Path,
     encode: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
+    let parent = CaptureParent::observe(path)?;
     let existing = validate_destination(path)?;
-    // The staging name shares the destination directory/filesystem.
+    parent.check()?;
+    // The staging name shares the initially resolved destination
+    // directory/filesystem; it does not follow a retargeted parent alias.
     // Close the handle before renaming (also required on some Windows
     // filesystems), and never unlink the previous capture first.
-    let (mut stage, file) = create_stage(path, existing.is_some())?;
+    let (mut stage, file) = create_stage(path, &parent.resolved, existing.is_some())?;
     let mut sink = BufWriter::new(file);
     encode(&mut sink)?;
     sink.flush()?;
+    parent.check()?;
     let final_destination = validate_destination(path)?;
     if !destination_unchanged(existing.as_ref(), final_destination.as_ref()) {
         return Err(io::Error::other(
@@ -263,6 +309,9 @@ fn publish_capture(
     // regular file or a symlink, even if the destination itself is unchanged.
     stage.check(sink.get_ref())?;
     drop(sink);
+    parent.check()?;
+    // Keep the original destination spelling for rename, including its
+    // platform path syntax. These checks are not a directory lease.
     fs::rename(stage.path.as_ref().expect("stage exists"), path)?;
     // The stage no longer exists. Disarm cleanup rather than attempting
     // to remove a name that another process might now reuse.
@@ -633,6 +682,119 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(paths.len(), 1);
         paths[0].clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stable_parent_alias_preserves_normal_publication() {
+        use std::os::unix::fs::symlink;
+
+        let out = Output::new();
+        let directory = out.0.join("real");
+        let alias = out.0.join("alias");
+        fs::create_dir(&directory).unwrap();
+        symlink(&directory, &alias).unwrap();
+        let path = alias.join("render.png");
+        let img = RgbImage::from_raw(1, 1, vec![7, 8, 9]).unwrap();
+        for previous in [None, Some(b"prior capture".as_slice())] {
+            if let Some(bytes) = previous {
+                fs::write(&path, bytes).unwrap();
+            }
+            publish_capture(&path, |sink| {
+                assert_eq!(stage_path(&directory).parent(), Some(directory.as_path()));
+                assert_eq!(fs::read(&path).ok().as_deref(), previous);
+                write_png(sink, &img).map_err(io::Error::other)
+            })
+            .unwrap();
+            assert_eq!(image::open(&path).unwrap().to_rgb8(), img);
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_alias_retarget_or_removal_cleans_original_stage() {
+        use std::os::unix::fs::symlink;
+
+        // Both absence and existence of a prior capture, with success
+        // and failure from the encoder itself; never touch the alternate
+        // directory's capture.
+        for previous in [false, true] {
+            for retarget in [false, true] {
+                for fail in [false, true] {
+                    let out = Output::new();
+                    let from = out.0.join("from");
+                    let to = out.0.join("to");
+                    let alias = out.0.join("alias");
+                    fs::create_dir(&from).unwrap();
+                    fs::create_dir(&to).unwrap();
+                    symlink(&from, &alias).unwrap();
+                    let name = "render.png";
+                    if previous {
+                        fs::write(from.join(name), b"previous").unwrap();
+                    }
+                    fs::write(to.join(name), b"unrelated").unwrap();
+                    let error = publish_capture(&alias.join(name), |sink| {
+                        sink.write_all(b"staged bytes")?;
+                        sink.flush()?;
+                        assert!(stage_path(&from).is_file());
+                        fs::remove_file(&alias)?;
+                        if retarget {
+                            symlink(&to, &alias)?;
+                        }
+                        if fail {
+                            Err(io::Error::other("encoder failure"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .unwrap_err();
+                    assert!(error.to_string().contains(if fail {
+                        "encoder failure"
+                    } else {
+                        "capture parent changed"
+                    }));
+                    assert_eq!(
+                        fs::read(from.join(name)).ok().as_deref(),
+                        previous.then_some(b"previous".as_slice())
+                    );
+                    assert_eq!(fs::read(to.join(name)).unwrap(), b"unrelated");
+                    assert_eq!(fs::read_dir(&from).unwrap().count(), usize::from(previous));
+                    assert_eq!(fs::read_dir(&to).unwrap().count(), 1);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_replacement_at_same_resolved_path_is_not_accepted() {
+        let out = Output::new();
+        let parent = out.0.join("real");
+        let moved = out.0.join("moved");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("render.png");
+        fs::write(&path, b"old capture").unwrap();
+        let error = publish_capture(&path, |sink| {
+            sink.write_all(b"staged")?;
+            sink.flush()?;
+            let stage_name = stage_path(&parent).file_name().unwrap().to_owned();
+            fs::rename(&parent, &moved)?;
+            fs::create_dir(&parent)?;
+            fs::write(parent.join(stage_name), b"unrelated stage")?;
+            fs::write(&path, b"new capture")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("capture parent changed"));
+        assert_eq!(fs::read(&path).unwrap(), b"new capture");
+        assert_eq!(fs::read(moved.join("render.png")).unwrap(), b"old capture");
+        // The moved directory cannot be found through the captured
+        // name: best effort cleanup leaves that stage, and never
+        // removes the unrelated one in the replacement directory.
+        assert_eq!(fs::read(stage_path(&parent)).unwrap(), b"unrelated stage");
+        assert_eq!(fs::read(stage_path(&moved)).unwrap(), b"staged");
     }
 
     #[cfg(unix)]

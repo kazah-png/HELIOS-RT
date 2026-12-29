@@ -110,9 +110,15 @@ not copied. Before publication the staged pathname is checked against
 the still-open file and its original identity (Unix device/inode,
 otherwise available creation time as a weaker indicator), length and
 available modification time. Cleanup skips a detected substituted or
-nonregular staging entry. Stage and destination comparisons are best-effort;
-there is no atomic path lease, no guarantee against every concurrent
-change, and no power-loss durability guarantee.
+nonregular staging entry. The parent directory is resolved before staging
+and its resolution and identity are rechecked before publication. Stable
+directory aliases work normally; if an alias is retargeted or removed,
+the operation aborts and cleans its own stage in the originally resolved
+directory when still reachable. A moved original directory may leave a
+stage behind; an unrelated replacement is not removed. Stage, parent and
+destination comparisons are best-effort; there is no atomic path lease,
+no guarantee against every concurrent change, and no power-loss durability
+guarantee.
 PNG regression tests decode actual output files and run without a GPU;
 they do not validate the GPU rendering pipeline.
 
