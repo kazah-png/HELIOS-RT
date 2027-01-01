@@ -6,6 +6,15 @@ All notable changes to HELIOS-RT are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Expose the checked CPU-side PNG exporter through the library, including
+  a generic writer endpoint for in-memory capture bytes or other caller-owned
+  streams. Share exactly the same validation, RGB conversion and PNG
+  encoding with the staged file endpoint; validation does not touch the
+  writer and late encoding/flush failures are propagated. Three writer
+  regressions and an external public-API test cover byte equivalence and
+  failure boundaries without a GPU or a window.
+
 ### Fixed
 - Stage PNG writes in the initially resolved parent directory and recheck
   the supplied parent resolution and directory identity before publication.

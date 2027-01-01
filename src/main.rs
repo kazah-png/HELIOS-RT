@@ -7,11 +7,11 @@
 //! fluid live: every redraw advances the Navier-Stokes solver one step, resets
 //! the accumulator and re-traces a fresh batch of spectral samples.
 //!
-mod export;
 mod gpu;
 
 use wgpu::util::DeviceExt;
 
+use helios_rt::export;
 use helios_rt::math::Vec3;
 use helios_rt::scene::Scene;
 

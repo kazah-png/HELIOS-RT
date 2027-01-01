@@ -49,6 +49,38 @@ pub fn accumulate_to_png(
     samples: u32,
     path: &str,
 ) -> Result<(), String> {
+    let img = accumulated_image(accum, width, height, samples)?;
+    publish_capture(Path::new(path), |sink| {
+        write_png(sink, &img).map_err(io::Error::other)
+    })
+    .map_err(|e| format!("png write {path}: {e}"))
+}
+
+/// Encode an accumulated linear-per-sample image directly to a caller's writer.
+///
+/// The same exact RGBA shape, finite-RGB validation, tone mapping and PNG
+/// encoder settings as [accumulate_to_png] apply. Validation and RGB
+/// allocation finish before the first write. This endpoint never opens,
+/// creates or replaces a file itself. Closing-chunk and flush failures are
+/// reported to the caller; an I/O failure may leave a partial stream.
+/// For staged replacement of a capture file, use [accumulate_to_png].
+pub fn accumulate_to_png_writer<W: Write>(
+    accum: &[f32],
+    width: u32,
+    height: u32,
+    samples: u32,
+    sink: W,
+) -> Result<(), String> {
+    let img = accumulated_image(accum, width, height, samples)?;
+    write_png(sink, &img).map_err(|e| format!("PNG encode: {e}"))
+}
+
+fn accumulated_image(
+    accum: &[f32],
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> Result<RgbImage, String> {
     if width == 0 || height == 0 {
         return Err("PNG dimensions must be nonzero".into());
     }
@@ -72,7 +104,7 @@ pub fn accumulate_to_png(
     }
 
     let samples = samples.max(1) as f32;
-    let white_x = helios_rt::math::D65_X;
+    let white_x = crate::math::D65_X;
     let scale = 1.0 + 0.06 * (1.0 - white_x / 0.3127).abs();
     let mut rgb = Vec::new();
     rgb.try_reserve_exact(expected / 4 * 3)
@@ -83,12 +115,7 @@ pub fn accumulate_to_png(
             rgb.push(((1.0 - (-t * 4.0).exp()) * 255.0).clamp(0.0, 255.0) as u8);
         }
     }
-    let img: RgbImage =
-        ImageBuffer::from_raw(width, height, rgb).ok_or("PNG RGB buffer shape mismatch")?;
-    publish_capture(Path::new(path), |sink| {
-        write_png(sink, &img).map_err(io::Error::other)
-    })
-    .map_err(|e| format!("png write {path}: {e}"))
+    ImageBuffer::from_raw(width, height, rgb).ok_or_else(|| "PNG RGB buffer shape mismatch".into())
 }
 
 struct StagedCapture {
@@ -453,6 +480,84 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn writer_matches_staged_capture_bytes_for_varied_images() {
+        let out = Output::new();
+        let mut seed = 0xb7dc_67a9u32;
+        for (width, height, samples) in [(1, 1, 0), (2, 7, 1), (7, 2, 3), (64, 3, 32)] {
+            let rgba = (0..width * height)
+                .flat_map(|i| {
+                    let mut rgb = [0.0; 3];
+                    for value in &mut rgb {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *value = ((seed >> 8) as i32 - (1 << 23)) as f32 / 65536.0;
+                    }
+                    if i == 0 {
+                        rgb = [f32::MAX, -f32::MAX, 0.0];
+                    }
+                    [rgb[0], rgb[1], rgb[2], f32::NAN]
+                })
+                .collect::<Vec<_>>();
+            out.save(&rgba, width, height, samples).unwrap();
+            let from_file = fs::read(out.path()).unwrap();
+            let mut from_writer = Vec::new();
+            accumulate_to_png_writer(&rgba, width, height, samples, &mut from_writer).unwrap();
+            assert_eq!(from_writer, from_file);
+            let image = image::load_from_memory(&from_writer).unwrap().to_rgb8();
+            assert_eq!(image.dimensions(), (width, height));
+            assert_eq!(image, out.pixels());
+        }
+    }
+
+    #[test]
+    fn writer_rejects_bad_shape_or_nonfinite_rgb_before_touching_sink() {
+        struct Untouched;
+        impl Write for Untouched {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("validation must precede all writes")
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("validation must precede all flushes")
+            }
+        }
+        let cases: &[(&[f32], u32, u32)] = &[
+            (&[], 0, 1),
+            (&[], 1, 0),
+            (&[0.0; 3], 1, 1),
+            (&[0.0; 5], 1, 1),
+            (&[], u32::MAX, u32::MAX),
+            (&[0.0, f32::NAN, 1.0, 0.0], 1, 1),
+            (&[0.0, 1.0, f32::INFINITY, 0.0], 1, 1),
+            (&[f32::NEG_INFINITY, 0.0, 1.0, 0.0], 1, 1),
+        ];
+        for (rgba, width, height) in cases {
+            assert!(accumulate_to_png_writer(rgba, *width, *height, 1, Untouched).is_err());
+        }
+    }
+
+    #[test]
+    fn writer_propagates_failures_during_encoding_and_final_flush() {
+        let rgba = [0.25, 1.0, 0.0, f32::NAN, 1.0, 0.0, 0.25, 12.0];
+        let mut complete = Vec::new();
+        accumulate_to_png_writer(&rgba, 2, 1, 1, &mut complete).unwrap();
+        for limit in [0, 7, complete.len() - 12, complete.len() - 1] {
+            let mut sink = FaultingSink {
+                limit: Some(limit),
+                ..FaultingSink::default()
+            };
+            let error = accumulate_to_png_writer(&rgba, 2, 1, 1, &mut sink).unwrap_err();
+            assert!(error.contains("injected write failure"), "{error}");
+            assert_eq!(sink.bytes, complete[..limit]);
+        }
+        let mut sink = FaultingSink {
+            fail_flush: true,
+            ..FaultingSink::default()
+        };
+        let error = accumulate_to_png_writer(&rgba, 2, 1, 1, &mut sink).unwrap_err();
+        assert!(error.contains("injected flush failure"), "{error}");
+        assert_eq!(sink.bytes, complete);
     }
 
     #[test]

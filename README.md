@@ -122,6 +122,27 @@ guarantee.
 PNG regression tests decode actual output files and run without a GPU;
 they do not validate the GPU rendering pipeline.
 
+The CPU exporter is also available from the library as
+`helios_rt::export::accumulate_to_png_writer`, for callers who already
+have an RGBA accumulation and need PNG bytes without an intermediate file:
+
+```rust
+use helios_rt::export::accumulate_to_png_writer;
+
+let rgba = [0.0, 0.5, 2.0, 0.0]; // one pixel, two accumulated samples
+let mut png = Vec::new();
+accumulate_to_png_writer(&rgba, 1, 1, 2, &mut png).unwrap();
+```
+
+The writer produces the same PNG bytes as the staged file exporter for
+the same input, checking dimensions, buffer length and finite RGB
+before writing anything. It reports closing-chunk and flush failures;
+an I/O failure may leave partial bytes in a caller-supplied writer.
+For safe replacement of an existing capture on disk, keep using
+`helios_rt::export::accumulate_to_png`. Neither API runs the GPU or
+fluid simulation.
+
+
 ### CLI options
 
 | Flag | Default | Description |

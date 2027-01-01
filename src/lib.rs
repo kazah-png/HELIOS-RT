@@ -5,5 +5,6 @@
 //! WGSL compute shaders.
 
 pub mod accel;
+pub mod export;
 pub mod math;
 pub mod scene;
